@@ -229,7 +229,9 @@ test('rollback: mounting again with observe restores the untouched request', asy
 
 test('fail-open: malformed requests and a missing session still call next()', () => {
   const dir = newDir()
-  const host = mount({ logDir: dir, mode: 'apply' })
+  // keepRecent* 0 so the fixture is foldable and clears the 0.1.23 nudge gate; this test is
+  // about fail-open behaviour, not about the thresholds.
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
   const listener = host.streamListener()
   const runtime = { adapterStream: () => 'STREAM' }
 
@@ -634,7 +636,9 @@ test('the reminder threshold is configurable (remindMinResults / remindMinBytes)
 })
 test('the reminder fires for small results that a sweep would not touch (measured probe)', async () => {
   const dir = newDir()
-  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  // remindMinBytes 0 on purpose: this test is about the COUNT including small results. Whether
+  // a 600 B pile is worth an interruption is the 0.1.23 gate, covered by test 59.
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, remindMinBytes: 0 })
   // three 200-byte outputs: below minBytes, so a sweep would not remove any of them.
   // The probe agent ran exactly this shape and never saw a reminder before 0.1.5.
   const list = [
@@ -1158,7 +1162,7 @@ test('59. the runtime-context snapshot at the tail does not hide the re-anchor n
       id: 'u-ctx',
       role: 'user',
       source: { kind: 'runtime-context', form: 'snapshot', sections: [] },
-      content: [textBlock('Current working directory: "C:\\work".')],
+      content: [textBlock('Current working directory: "E:\\dsh".')],
     },
   ]
   let captured = null
@@ -1317,7 +1321,9 @@ test('60. the receipt is discounted on EVERY later request, not just the next on
 })
 
 test('56. real output travelling with the receipt still gets the nudge', async () => {
-  const host = mount({ logDir: newDir(), mode: 'apply' })
+  // keepRecentResults 0: the point here is that the receipt is discounted, not that the result
+  // is still inside the keep window.
+  const host = mount({ logDir: newDir(), mode: 'apply', keepRecentResults: 0 })
   const tool = host.tools.get('finish_task')
   const live = messages()
   const receipt = await tool.execute(
@@ -1397,4 +1403,37 @@ test('58. a receipt carrying JSON-escaped characters is still recognised', async
   )
   assert.equal(returned, 'NEXT', 'the escaped receipt is the same receipt')
   assert.equal(captured, null)
+})
+
+test('59. the nudge needs a foldable result AND remindMinBytes of pending (0.1.23)', () => {
+  const pair = (n, bytes) => ([
+    {
+      id: 'a-' + n, role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'c-' + n, name: 'run_code', arguments: {} }],
+    },
+    {
+      id: 'r-' + n, role: 'tool', toolCallId: 'c-' + n, isError: false,
+      source: { kind: 'tool', callId: 'c-' + n }, content: [textBlock('z'.repeat(bytes))],
+    },
+  ])
+  const base = [{ id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] }]
+  const call = (list, sid) => {
+    const host = mount({ logDir: newDir(), mode: 'apply' })
+    let seen = 'NEXT'
+    host.streamListener().call(
+      { adapterStream: () => { seen = 'STREAM'; return 'STREAM' } },
+      { sessionId: sid, messages: list },
+      () => 'NEXT',
+    )
+    return seen
+  }
+  // foldable (the oldest escapes keepRecentResults: 2) but 1.8 KB < remindMinBytes: stay quiet
+  assert.equal(call([...base, ...pair(1, 600), ...pair(2, 600), ...pair(3, 600)], 's-g1'), 'NEXT',
+    'a foldable pile under remindMinBytes is not worth an interruption')
+  // same shape, over the byte gate
+  assert.equal(call([...base, ...pair(1, 600), ...pair(2, 600), ...pair(3, 3000)], 's-g2'), 'STREAM',
+    'foldable and over the gate nudges')
+  // plenty of bytes, but every result is still inside keepRecentResults: nothing to fold yet
+  assert.equal(call([...base, ...pair(1, 4000), ...pair(2, 4000)], 's-g3'), 'NEXT',
+    'bytes alone do not justify a nudge')
 })
