@@ -1,0 +1,27 @@
+# dsh-task-sweep —— DSH bundle patch
+#
+# One agent tool (finish_task), one llm/stream listener, and two prompt registrations
+# (a static rule section, about 180 tokens of cached text, plus a short dynamic
+# "pending" runtime-context line). Nothing else:
+#   - no session storage writes: the session log stays byte-identical
+#   - the tool schema is resident (about 245 tokens per request) so the model sees it
+#
+# mode defaults to "observe": it only measures what a sweep WOULD save.
+# Switch to "apply" after reading the numbers in the log.
+# ============================================================================
+
+- insert:
+    - id: dsh-task-sweep
+      name: dsh-task-sweep
+      config:
+        mode: observe
+        keepRecentImages: 2
+        keepRecentResults: 2
+        minBytes: 512
+        cleanLargeText: false
+        largeBytes: 8192
+        protectTools: []   # empty: fold by "is this item finished", not by tool type
+        logDir: ''
+        maxMarksPerSession: 2000
+        remindMinResults: 3
+        remindMinBytes: 4096

@@ -1,0 +1,1400 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { apply } from '../lib/index.js'
+import { DEFAULTS } from '../lib/rewrite.js'
+
+const image = (bytes) => ({
+  type: 'image',
+  attachment: {
+    attachmentId: 'sha256:' + 'b'.repeat(64),
+    mediaType: 'image/png',
+    bytes,
+    width: 1280,
+    height: 720,
+  },
+})
+
+const textBlock = (value) => ({ type: 'text', text: value })
+
+const messages = () => [
+  { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+  {
+    id: 'a-1',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c1', name: 'run_code', arguments: {} }],
+  },
+  {
+    id: 'r-1',
+    role: 'tool',
+    toolCallId: 'c1',
+    isError: false,
+    source: { kind: 'tool', callId: 'c1' },
+    content: [textBlock('screenshot taken'), image(180000)],
+  },
+]
+
+function mount(config) {
+  const hooks = []
+  const tools = new Map()
+  const prompts = []
+  const warnings = []
+  const ctx = {
+    logger: { warn: (line) => warnings.push(String(line)) },
+    on(eventName, listener) {
+      hooks.push({ eventName, listener })
+      return () => {}
+    },
+    inject(deps, callback) {
+      const scope = {}
+      if (deps.includes('tools')) {
+        scope.tools = { register: (definition) => tools.set(definition.name, definition) }
+      }
+      if (deps.includes('systemPrompt')) {
+        scope.systemPrompt = {
+          section: (definition) => { prompts.push({ kind: 'section', definition }); return () => {} },
+          context: (definition) => { prompts.push({ kind: 'context', definition }); return () => {} },
+        }
+      }
+      callback(scope)
+    },
+  }
+  // The runtime-context reminder is opt-in since 0.1.15; the channel tests below exercise
+  // it explicitly, and one test below proves the shipped default still registers nothing.
+  apply(ctx, { contextReminder: true, ...(config || {}) })
+  return {
+    hooks,
+    tools,
+    prompts,
+    warnings,
+    streamListener: () => hooks.find((item) => item.eventName === 'llm/stream')?.listener,
+    section: () => prompts.find((item) => item.kind === 'section')?.definition,
+    contextProvider: () => prompts.find((item) => item.kind === 'context')?.definition,
+  }
+}
+
+function readJsonl(path) {
+  const out = []
+  for (const line of readFileSync(path, 'utf8').split('\n')) {
+    if (!line.trim()) continue
+    try {
+      out.push(JSON.parse(line))
+    } catch {
+      // a half-written line from a crash: the loader skips it, so does this helper
+    }
+  }
+  return out
+}
+
+function logFileFor(dir, prefix) {
+  const name = readdirSync(dir).find((entry) => entry.startsWith(prefix) && entry.endsWith('.jsonl'))
+  assert.ok(name, 'a log file exists: ' + prefix)
+  return join(dir, name)
+}
+
+function marksFileFor(dir) {
+  const name = readdirSync(dir).find((entry) => entry.startsWith('marks-') && entry.endsWith('.jsonl'))
+  assert.ok(name, 'a marks file exists')
+  return join(dir, name)
+}
+
+function newDir() {
+  return mkdtempSync(join(tmpdir(), 'task-sweep-'))
+}
+
+test('mounts, registers finish_task and writes a mounted line', () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'observe' })
+  assert.ok(host.tools.has('finish_task'), 'finish_task is registered')
+  assert.equal(typeof host.streamListener(), 'function', 'llm/stream listener is registered')
+
+  const definition = host.tools.get('finish_task')
+  assert.equal(definition.resident, true, 'resident: Deep PTC keeps the schema in every SDK')
+  // summary is optional on purpose: an empty call is the pending query (P3).
+  assert.equal(definition.parameters.required, undefined)
+  assert.equal(definition.parameters.properties.summary.type, 'string')
+  assert.equal(definition.parameters.properties.keep.type, 'boolean')
+  assert.equal(definition.parameters.additionalProperties, false)
+  assert.match(definition.description, /no summary/, 'the query form is documented for the model')
+
+  const lines = readJsonl(logFileFor(dir, 'log-plugin'))
+  const mounted = lines.find((line) => line.kind === 'mounted')
+  assert.ok(mounted, 'mounted line exists')
+  assert.equal(mounted.mode, 'observe')
+})
+
+test('finish_task records a mark keyed by the call id alone', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'observe' })
+  const list = messages()
+  const reply = await host.tools.get('finish_task').execute(
+    { summary: '把记事本窗口拖到左边' },
+    { agent: { id: 's-1', session: { id: 's-1', deriveMessages: () => list } } },
+  )
+  assert.match(reply, /已完成：把记事本窗口拖到左边/)
+  assert.match(reply, /observe/)
+
+  const markLines = readJsonl(marksFileFor(dir))
+  assert.equal(markLines.length, 1)
+  assert.equal(markLines[0].v, 1)
+  assert.equal(markLines[0].sessionId, 's-1')
+  assert.equal(markLines[0].resultKeys.length, 1)
+  assert.equal(markLines[0].resultKeys[0], 'c1', 'no content hash: it would drift on compaction')
+  assert.equal(markLines[0].images, 1)
+  assert.equal(markLines[0].bytes, 180000 + Buffer.byteLength('screenshot taken'))
+})
+
+test('observe mode leaves the request alone: next() runs, no adapter dispatch', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = messages()
+  await host.tools.get('finish_task').execute({ summary: 'item done' }, {
+    agent: { id: 's-1', session: { id: 's-1', deriveMessages: () => list } },
+  })
+
+  let adapterCalls = 0
+  const runtime = { adapterStream: () => { adapterCalls += 1; return 'STREAM' } }
+  let nextCalled = 0
+  const returned = host.streamListener().call(runtime, { sessionId: 's-1', messages: list }, () => {
+    nextCalled += 1
+    return 'NEXT'
+  })
+
+  assert.equal(returned, 'NEXT')
+  assert.equal(nextCalled, 1)
+  assert.equal(adapterCalls, 0)
+
+  const lines = readJsonl(logFileFor(dir, 'log-s'))
+  const observed = lines.find((line) => line.kind === 'observe')
+  assert.ok(observed, 'observe statistics were logged')
+  assert.equal(observed.images, 1)
+  assert.ok(observed.saveBytes > 179000, 'the 180 KB screenshot payload is what gets saved')
+})
+
+test('apply mode dispatches the rewritten request through adapterStream', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = messages()
+  await host.tools.get('finish_task').execute({ summary: '把记事本窗口拖到左边' }, {
+    agent: { id: 's-1', session: { id: 's-1', deriveMessages: () => list } },
+  })
+
+  let captured = null
+  const runtime = { adapterStream: (options) => { captured = options; return 'STREAM' } }
+  let nextCalled = 0
+  const returned = host.streamListener().call(runtime, { sessionId: 's-1', messages: list }, () => {
+    nextCalled += 1
+    return 'NEXT'
+  })
+
+  assert.equal(returned, 'STREAM')
+  assert.equal(nextCalled, 0, 'next() is not called when the request is rewritten')
+  assert.ok(captured, 'the adapter received a request')
+  assert.notEqual(captured.messages, list)
+  assert.equal(captured.messages.length, list.length)
+  assert.equal(captured.messages[0], list[0], 'user message untouched')
+  assert.equal(captured.messages[1], list[1], 'assistant message untouched')
+  assert.equal(captured.messages[2].toolCallId, 'c1', 'pairing kept')
+  assert.equal(captured.messages[2].content.length, 1)
+  assert.match(captured.messages[2].content[0].text, /\[已完成\] 把记事本窗口拖到左边/)
+  assert.equal(list[2].content.length, 2, 'the input array was not mutated')
+
+  const lines = readJsonl(logFileFor(dir, 'log-s'))
+  assert.ok(lines.some((line) => line.kind === 'sweep'))
+})
+
+test('rollback: mounting again with observe restores the untouched request', async () => {
+  const dir = newDir()
+  const list = messages()
+  const first = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  await first.tools.get('finish_task').execute({ summary: 'item' }, {
+    agent: { id: 's-1', session: { id: 's-1', deriveMessages: () => list } },
+  })
+  const runtime = { adapterStream: () => 'STREAM' }
+  assert.equal(first.streamListener().call(runtime, { sessionId: 's-1', messages: list }, () => 'NEXT'), 'STREAM')
+
+  // flipping the config back must restore the original request immediately, because
+  // nothing was ever written to the session: the mark alone decides.
+  const second = mount({ logDir: dir, mode: 'observe' })
+  let adapterCalls = 0
+  const runtime2 = { adapterStream: () => { adapterCalls += 1; return 'STREAM' } }
+  const returned = second.streamListener().call(runtime2, { sessionId: 's-1', messages: list }, () => 'NEXT')
+  assert.equal(returned, 'NEXT')
+  assert.equal(adapterCalls, 0)
+})
+
+test('fail-open: malformed requests and a missing session still call next()', () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply' })
+  const listener = host.streamListener()
+  const runtime = { adapterStream: () => 'STREAM' }
+
+  const noSession = listener.call(runtime, { messages: [] }, () => 'NEXT')
+  assert.equal(noSession, 'NEXT')
+
+  const noMessages = listener.call(runtime, { sessionId: 's-unknown', messages: null }, () => 'NEXT')
+  assert.equal(noMessages, 'NEXT')
+
+  // 0.1.15: a session with pending results and no mark yet IS nudged even when the
+  // saving cannot be computed; only the malformed shapes above stay untouched.
+  const unknownSession = listener.call(runtime, { sessionId: 'nobody', messages: messages() }, () => 'NEXT')
+  assert.equal(unknownSession, 'STREAM', 'pending work with no anchor still gets the nudge')
+
+  // a runtime without adapterStream must fall back rather than crash
+  const list = messages()
+  const applyHost = mount({ logDir: dir, mode: 'apply' })
+  return applyHost.tools.get('finish_task').execute({ summary: 'item' }, {
+    agent: { id: 's-9', session: { id: 's-9', deriveMessages: () => list } },
+  }).then(() => {
+    const degraded = applyHost.streamListener().call({}, { sessionId: 's-9', messages: list }, () => 'NEXT')
+    assert.equal(degraded, 'NEXT')
+  })
+})
+
+test('finish_task never claims results from before the last user message', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'observe' })
+  const list = [
+    { id: 'u-old', role: 'user', source: { kind: 'user' }, content: [textBlock('earlier work')] },
+    {
+      id: 'a-old', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'old1', name: 'run_code', arguments: {} }],
+    },
+    {
+      id: 'r-old', role: 'tool', toolCallId: 'old1', isError: false,
+      source: { kind: 'tool', callId: 'old1' }, content: [image(99000)],
+    },
+    { id: 'u-new', role: 'user', source: { kind: 'user' }, content: [textBlock('new task')] },
+    {
+      id: 'a-new', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'new1', name: 'run_code', arguments: {} }],
+    },
+    {
+      id: 'r-new', role: 'tool', toolCallId: 'new1', isError: false,
+      source: { kind: 'tool', callId: 'new1' }, content: [image(70000)],
+    },
+  ]
+  await host.tools.get('finish_task').execute({ summary: 'this item only' }, {
+    agent: { id: 's-2', session: { id: 's-2', deriveMessages: () => list } },
+  })
+  const marks = readJsonl(marksFileFor(dir))
+  assert.equal(marks.length, 1)
+  assert.equal(marks[0].resultKeys.length, 1, 'only the result after the last user message is claimed')
+  assert.equal(marks[0].resultKeys[0], 'new1')
+  assert.equal(marks[0].images, 1)
+})
+
+test('an injected user-role notice mid-item does not cut the item in half', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'observe' })
+  const list = [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('do the task')] },
+    {
+      id: 'a-1', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'c1', name: 'read_image', arguments: {} }],
+    },
+    {
+      id: 'r-1', role: 'tool', toolCallId: 'c1', isError: false,
+      source: { kind: 'tool', callId: 'c1' }, content: [image(80000)],
+    },
+    // dsh-repeat-tool-reminder injects this in the middle of a repeated-tool run
+    {
+      id: 'n-1', role: 'user', source: { kind: 'repeat-tool-reminder' },
+      content: [textBlock('you are repeating the same tool call')],
+    },
+    {
+      id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'c2', name: 'read_image', arguments: {} }],
+    },
+    {
+      id: 'r-2', role: 'tool', toolCallId: 'c2', isError: false,
+      source: { kind: 'tool', callId: 'c2' }, content: [image(80000)],
+    },
+  ]
+  await host.tools.get('finish_task').execute({ summary: 'both shots belong to this item' }, {
+    agent: { id: 's-3', session: { id: 's-3', deriveMessages: () => list } },
+  })
+  const marks = readJsonl(marksFileFor(dir))
+  assert.equal(marks[0].resultKeys.length, 2, 'both results belong to the same item')
+  assert.equal(marks[0].images, 2)
+})
+
+test('an unwritable log directory never breaks mounting or a request', async () => {
+  const host = mount({ logDir: 'Z:/definitely-not-writable/task-sweep', mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  assert.ok(host.tools.has('finish_task'))
+  const list = messages()
+  const reply = await host.tools.get('finish_task').execute({ summary: 'still works' }, {
+    agent: { id: 's-4', session: { id: 's-4', deriveMessages: () => list } },
+  })
+  assert.match(reply, /已完成：still works/)
+  // the mark lives in memory even when the log directory is unwritable, so the
+  // sweep still works; what matters is that nothing threw and a stream came back
+  let nextCalled = 0
+  const returned = host.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-4', messages: list }, () => {
+    nextCalled += 1
+    return 'NEXT'
+  })
+  assert.equal(returned, 'STREAM')
+  assert.equal(nextCalled, 0)
+})
+
+test('a truncated last line in the marks file is skipped, not fatal', async () => {
+  const dir = newDir()
+  const first = mount({ logDir: dir, mode: 'observe' })
+  const list = messages()
+  await first.tools.get('finish_task').execute({ summary: 'round one' }, {
+    agent: { id: 's-5', session: { id: 's-5', deriveMessages: () => list } },
+  })
+  // simulate a crash: append a half-written line
+  const { appendFileSync } = await import('node:fs')
+  appendFileSync(marksFileFor(dir), '{"v":1,"sessionId":"s-5","at":999')
+
+  const second = mount({ logDir: dir, mode: 'observe' })
+  let nextCalled = 0
+  const returned = second.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-5', messages: list }, () => {
+    nextCalled += 1
+    return 'NEXT'
+  })
+  assert.equal(returned, 'NEXT')
+  assert.equal(nextCalled, 1)
+
+  // and a new item can still be recorded on top of the damaged file
+  const reply = await second.tools.get('finish_task').execute({ summary: 'round two' }, {
+    agent: { id: 's-5', session: { id: 's-5', deriveMessages: () => list } },
+  })
+  assert.match(reply, /已完成：round two/)
+  const marks = readJsonl(marksFileFor(dir)).filter((line) => line && line.v === 1)
+  assert.ok(marks.length >= 1)
+})
+test('a second mark keeps the first item swept (measured S1 regression)', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = messages()
+  const session = { id: 's-1', deriveMessages: () => list }
+  const exec = { agent: { id: 's-1', session } }
+
+  await host.tools.get('finish_task').execute({ summary: 'item one' }, exec)
+
+  // a second item keeps accumulating results on the same message list
+  list.push(
+    {
+      id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'c2', name: 'run_code', arguments: {} }],
+    },
+    {
+      id: 'r-2', role: 'tool', toolCallId: 'c2', isError: false,
+      source: { kind: 'tool', callId: 'c2' }, content: [image(120000)],
+    },
+  )
+  await host.tools.get('finish_task').execute({ summary: 'item two' }, exec)
+
+  let captured = null
+  host.streamListener().call({ adapterStream: (options) => { captured = options; return 'STREAM' } }, { sessionId: 's-1', messages: list }, () => 'NEXT')
+  assert.ok(captured, 'the request was rewritten')
+  const swept = captured.messages.filter((m) => m.role === 'tool' && Array.isArray(m.content) && m.content[0]?.type === 'text')
+  assert.equal(swept.length, 2, 'both items stay swept')
+  assert.match(swept[0].content[0].text, /item one/)
+  assert.match(swept[1].content[0].text, /item two/)
+  assert.equal(captured.messages[2].toolCallId, 'c1', 'pairing kept for item one')
+})
+
+test('a later mark never claims results produced before the previous boundary (S2)', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'observe' })
+  const list = [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('do it')] },
+    {
+      id: 'a-1', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'c1', name: 'run_code', arguments: {} }],
+    },
+    { id: 'r-1', role: 'tool', toolCallId: 'c1', isError: false, source: { kind: 'tool', callId: 'c1' }, content: [image(80000)] },
+  ]
+  const exec = { agent: { id: 's-6', session: { id: 's-6', deriveMessages: () => list } } }
+  await host.tools.get('finish_task').execute({ summary: 'item one' }, exec)
+  list.push(
+    {
+      id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'c2', name: 'run_code', arguments: {} }],
+    },
+    { id: 'r-2', role: 'tool', toolCallId: 'c2', isError: false, source: { kind: 'tool', callId: 'c2' }, content: [image(90000)] },
+  )
+  await host.tools.get('finish_task').execute({ summary: 'item two' }, exec)
+  const marks = readJsonl(marksFileFor(dir))
+  assert.equal(marks.length, 2)
+  assert.equal(marks[1].resultKeys.length, 1, 'the second mark claims only its own result')
+  assert.equal(marks[1].resultKeys[0], 'c2')
+})
+test('fail-open: a throwing adapterStream falls back to next() exactly once', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = messages()
+  await host.tools.get('finish_task').execute({ summary: 'item' }, {
+    agent: { id: 's-7', session: { id: 's-7', deriveMessages: () => list } },
+  })
+  let nextCalled = 0
+  let threw = false
+  let returned = null
+  try {
+    returned = host.streamListener().call(
+      { adapterStream: () => { throw new Error('boom') } },
+      { sessionId: 's-7', messages: list },
+      () => { nextCalled += 1; return 'NEXT' },
+    )
+  } catch {
+    threw = true
+  }
+  assert.equal(threw, false, 'the failure is swallowed, not propagated')
+  assert.equal(nextCalled, 1, 'next() runs exactly once')
+  assert.equal(returned, 'NEXT')
+})
+
+test('a PTC derived screenshot message is claimed and swept as this item', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('look at the screen')] },
+    {
+      id: 'a-1', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'c1', name: 'run_code', arguments: {} }],
+    },
+    {
+      id: 'r-1', role: 'tool', toolCallId: 'c1', isError: false,
+      source: { kind: 'tool', callId: 'c1' }, content: [textBlock('ok')],
+    },
+    // Deep PTC splices the screenshot here: user role, source 'ptc-mode', no toolCallId
+    {
+      id: 'd-1', role: 'user', source: { kind: 'ptc-mode' },
+      content: [textBlock('Screenshot Region: (0,0,640,400)'), image(85000)],
+    },
+  ]
+  const exec = { agent: { id: 's-8', session: { id: 's-8', deriveMessages: () => list } } }
+  await host.tools.get('finish_task').execute({ summary: '看桌面' }, exec)
+
+  const marks = readJsonl(marksFileFor(dir))
+  assert.equal(marks.length, 1)
+  assert.equal(marks[0].images, 1, 'the derived screenshot is counted')
+  const derivedKeys = marks[0].resultKeys.filter((key) => key.startsWith('ptc:'))
+  assert.equal(derivedKeys.length, 1)
+  assert.equal(derivedKeys[0], 'ptc:d-1', 'the message id, not a content hash: offload would drift it')
+
+  let captured = null
+  host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-8', messages: list },
+    () => 'NEXT',
+  )
+  assert.ok(captured, 'the request was rewritten')
+  assert.equal(captured.messages.length, list.length)
+  assert.equal(captured.messages[0], list[0], 'genuine user message untouched')
+  assert.match(captured.messages[3].content[0].text, /\[已完成\] 看桌面/)
+  assert.equal(list[3].content.length, 2, 'the input array was not mutated')
+})
+
+test('an empty finish_task call reports pending and records no mark (P3)', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = messages()
+  const exec = { agent: { id: 's-p', session: { id: 's-p', deriveMessages: () => list } } }
+
+  const first = await host.tools.get('finish_task').execute({}, exec)
+  assert.match(first, /待清/)
+  assert.match(first, /1 张截图/)
+  assert.match(first, /token/)
+  assert.equal(readdirSync(dir).filter((name) => name.startsWith('marks-')).length, 0, 'a query writes no mark')
+
+  // asking twice gives the same answer: a query never claims
+  const second = await host.tools.get('finish_task').execute({}, exec)
+  assert.match(second, /1 张截图/)
+
+  // closing the item makes the next query empty
+  await host.tools.get('finish_task').execute({ summary: 'item' }, exec)
+  const third = await host.tools.get('finish_task').execute({}, exec)
+  assert.match(third, /还没有工具结果/)
+})
+
+test('the runtime-context snapshot shows pending work, then disappears after a mark', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = messages()
+  const context = host.contextProvider()
+  assert.ok(context, 'a context provider is registered')
+
+  // before any request nothing is known: no snapshot text, no per-request noise
+  assert.equal(context.text({ agent: { session: { id: 's-c' } } }), '')
+
+  // the request itself refreshes the estimate, so the next assembly can show it
+  host.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-c', messages: list }, () => 'NEXT')
+  const shown = context.text({ agent: { session: { id: 's-c' } } })
+  assert.match(shown, /没折/, 'the model is told there is unclosed work')
+  assert.match(shown, /finish_task/, 'and what to do about it')
+  // One fixed sentence: a snapshot that changed with every result would replace the
+  // runtime context on almost every request.
+  assert.equal(context.text({ agent: { session: { id: 's-c' } } }), shown)
+
+  await host.tools.get('finish_task').execute({ summary: '看桌面' }, {
+    agent: { id: 's-c', session: { id: 's-c', deriveMessages: () => list } },
+  })
+  assert.equal(context.text({ agent: { session: { id: 's-c' } } }), '', 'a closed item leaves no pending text')
+})
+
+test('the prompt section is static and spells out the per-item rule (P5)', () => {
+  const host = mount({ logDir: newDir(), mode: 'apply' })
+  const section = host.section()
+  assert.ok(section, 'a prompt section is registered')
+  assert.equal(section.name, 'dsh-task-sweep:finish-task')
+  assert.equal(section.order, 10196)
+  // Static text is not cosmetic: a section that changed per request would re-send the
+  // whole system prompt into the history on every turn.
+  assert.equal(section.text, mount({ logDir: newDir(), mode: 'apply' }).section().text)
+  assert.match(section.text, /finish_task/)
+  assert.match(section.text, /Desktop and GUI work/, 'desktop/screenshot work is called out')
+  assert.match(section.text, /no summary/, 'the query form is documented')
+
+  const context = host.contextProvider()
+  assert.equal(context.name, 'dsh-task-sweep:pending')
+  assert.equal(context.text(undefined), '', 'a missing assembly must not throw')
+  assert.equal(context.text({ agent: null }), '')
+  assert.equal(context.text({ agent: { session: { id: 'unknown-session' } } }), '')
+})
+
+test('a mark records what it claims and what the sweep really removes', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply' }) // default keepRecentImages: 2
+  const list = messages()
+  await host.tools.get('finish_task').execute({ summary: 'one' }, {
+    agent: { id: 's-k', session: { id: 's-k', deriveMessages: () => list } },
+  })
+  const marks = readJsonl(marksFileFor(dir))
+  assert.equal(marks[0].images, 1, 'the claim covers the screenshot')
+  assert.equal(marks[0].swept.results, 0, 'but the newest images are kept for comparison')
+  const markLine = readJsonl(logFileFor(dir, 'log-s-k')).find((line) => line.kind === 'mark')
+  assert.equal(markLine.sweptImages, 0)
+  assert.equal(markLine.saveTokens, 0)
+})
+
+test('the receipt counts the older screenshot this item releases (0.1.10 accounting)', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 1, keepRecentResults: 0 })
+  const shot = (id) => ({
+    id: 'r-' + id,
+    role: 'tool',
+    toolCallId: id,
+    isError: false,
+    source: { kind: 'tool', callId: id },
+    content: [textBlock('shot ' + id), image(600000)],
+  })
+  const call = (id) => ({
+    id: 'a-' + id,
+    role: 'assistant',
+    source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id, name: 'run_code', arguments: {} }],
+  })
+  const list = [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+    call('c1'),
+    shot('c1'),
+  ]
+  const exec = { agent: { id: 's-q', session: { id: 's-q', deriveMessages: () => list } } }
+  await host.tools.get('finish_task').execute({ summary: 'one' }, exec)
+
+  // Item two makes item one's screenshot the second-newest, so the sweep will now fold it.
+  // The 0.1.9 preview looked at this mark's keys alone, reported 0, and the sweep then
+  // removed one image: the receipt understated what it had just caused.
+  list.push(call('c2'), shot('c2'))
+  const second = await host.tools.get('finish_task').execute({ summary: 'two' }, exec)
+  assert.match(second, /预计折掉 1 条结果（1 张截图/, 'the receipt already counts the released screenshot')
+
+  const markLine = readJsonl(logFileFor(dir, 'log-s-q')).filter((line) => line.kind === 'mark').at(-1)
+  assert.equal(markLine.sweptImages, 1)
+  assert.ok(markLine.saveBytes > 0)
+
+  // The number in the receipt must be the number the sweep really removes.
+  host.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-q', messages: list }, () => 'NEXT')
+  const sweepLine = readJsonl(logFileFor(dir, 'log-s-q')).filter((line) => line.kind === 'sweep').at(-1)
+  assert.equal(sweepLine.results, 1, 'the sweep folded exactly the released screenshot')
+  assert.equal(sweepLine.saveBytes, markLine.saveBytes, 'preview and sweep report the same number')
+})
+test('the reminder threshold is configurable (remindMinResults / remindMinBytes)', () => {
+  const strict = mount({
+    logDir: newDir(), mode: 'apply', keepRecentImages: 0, keepRecentResults: 0,
+    remindMinResults: 99, remindMinBytes: 10000000,
+  })
+  const list = messages()
+  strict.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-t', messages: list }, () => 'NEXT')
+  assert.equal(strict.contextProvider().text({ agent: { session: { id: 's-t' } } }), '', 'above the thresholds: nothing shown')
+
+  // the 180 KB screenshot is above this bar, so the sentence appears
+  const early = mount({ logDir: newDir(), mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, remindMinBytes: 100000 })
+  early.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-t2', messages: list }, () => 'NEXT')
+  assert.match(early.contextProvider().text({ agent: { session: { id: 's-t2' } } }), /finish_task/)
+})
+test('the reminder fires for small results that a sweep would not touch (measured probe)', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  // three 200-byte outputs: below minBytes, so a sweep would not remove any of them.
+  // The probe agent ran exactly this shape and never saw a reminder before 0.1.5.
+  const list = [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+    { id: 'a-1', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c1', name: 'run_code', arguments: {} }] },
+    { id: 'r-1', role: 'tool', toolCallId: 'c1', source: { kind: 'tool', callId: 'c1' }, content: [textBlock('y'.repeat(200))] },
+    { id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c2', name: 'run_code', arguments: {} }] },
+    { id: 'r-2', role: 'tool', toolCallId: 'c2', source: { kind: 'tool', callId: 'c2' }, content: [textBlock('y'.repeat(200))] },
+    { id: 'a-3', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c3', name: 'run_code', arguments: {} }] },
+    { id: 'r-3', role: 'tool', toolCallId: 'c3', source: { kind: 'tool', callId: 'c3' }, content: [textBlock('y'.repeat(200))] },
+  ]
+  host.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-sm', messages: list }, () => 'NEXT')
+  // 0.1.17 (C15): 600 B of small results now clears smallBatchBytes, so the pile IS foldable and
+  // the reminder may honestly quote a saving -- before this they were locked in place forever.
+  assert.match(host.contextProvider().text({ agent: { session: { id: 's-sm' } } }), /finish_task/,
+    'the reminder still counts unclosed results, small or not')
+
+  const reply = await host.tools.get('finish_task').execute({}, {
+    agent: { id: 's-sm', session: { id: 's-sm', deriveMessages: () => list } },
+  })
+  assert.match(reply, /3 条结果/)
+  assert.match(reply, /可以清掉/, 'the batch is what would really be released')
+})
+
+test('one result below the batch floor is neither folded nor nagged about (0.1.17 / G23)', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  // A single 120 B step: folding it would replace 120 B with a ~70 B marker, and the nudge it
+  // used to produce led to exactly the empty folds measured in the replay harness (7 of 10).
+  const list = [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+    { id: 'a-1', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c1', name: 'run_code', arguments: {} }] },
+    { id: 'r-1', role: 'tool', toolCallId: 'c1', source: { kind: 'tool', callId: 'c1' }, content: [textBlock('z'.repeat(120))] },
+  ]
+  let captured = null
+  const returned = host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-one', messages: list },
+    () => 'NEXT',
+  )
+  assert.equal(returned, 'NEXT', 'nothing worth a fold, so nothing to nag about')
+  assert.equal(captured, null)
+
+  const reply = await host.tools.get('finish_task').execute({}, {
+    agent: { id: 's-one', session: { id: 's-one', deriveMessages: () => list } },
+  })
+  assert.match(reply, /1 条结果/)
+  assert.match(reply, /低于清理门槛/, 'one 120 B result is still below every threshold')
+})
+
+test('62. the fold spills the originals to disk and the receipt points at them', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply' })
+  const tool = host.tools.get('finish_task')
+  const live = messages()
+  const receipt = await tool.execute(
+    { summary: 'item with screenshots' },
+    { agent: { id: 's-p2', session: { id: 's-p2', deriveMessages: () => live } } },
+  )
+  const match = receipt.match(/；原文：(.+?)）$/)
+  assert.ok(match, 'the receipt carries a locator: ' + receipt)
+  const path = match[1]
+  assert.ok(path.includes('spill'), 'the locator points into the spill folder')
+  const spilled = JSON.parse(readFileSync(path, 'utf8'))
+  assert.equal(spilled.summary, 'item with screenshots')
+  assert.equal(spilled.results.length, 1)
+  assert.match(spilled.results[0].text, /screenshot taken/, 'the original text is on disk')
+  assert.ok(Array.isArray(spilled.results[0].imageIds), 'image identity is recorded too')
+})
+
+test('65. spill writes the folded result, not a neighbour shifted by a dropped message', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply' })
+  const tool = host.tools.get('finish_task')
+  const live = messages()
+  const exec = (summary) => tool.execute(
+    { summary },
+    { agent: { id: 's-sx', session: { id: 's-sx', deriveMessages: () => live } } },
+  )
+  // Fold 1 leaves a FLAT receipt, which the scan filter later drops -> every later index shifts.
+  const receipt1 = await exec('flat item')
+  live.push({
+    id: 'a-sx1', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c-sx1', name: 'finish_task', arguments: {} }],
+  })
+  live.push({
+    id: 'r-sx1', role: 'tool', toolCallId: 'c-sx1', isError: false, source: { kind: 'tool', callId: 'c-sx1' },
+    content: [textBlock(receipt1)],
+  })
+  // A tool result whose text must end up in the spill file.
+  live.push({
+    id: 'a-sx2', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c-sx2', name: 'run_code', arguments: {} }],
+  })
+  live.push({
+    id: 'r-sx2', role: 'tool', toolCallId: 'c-sx2', isError: false, source: { kind: 'tool', callId: 'c-sx2' },
+    content: [textBlock('the real folded output')],
+  })
+  const receipt2 = await exec('second item')
+  const match = receipt2.match(/；原文：(.+?)）$/)
+  assert.ok(match, 'locator printed: ' + receipt2)
+  const spilled = JSON.parse(readFileSync(match[1], 'utf8'))
+  assert.equal(spilled.results.length, 1)
+  assert.match(spilled.results[0].text, /the real folded output/, 'spill holds the folded result, not its neighbour')
+})
+
+test('63. an unwritable spill folder never breaks the fold', async () => {
+  const dir = newDir()
+  // A FILE where the spill folder belongs: mkdirSync fails, so the write must fail open.
+  writeFileSync(join(dir, 'spill'), 'not a folder', 'utf8')
+  const host = mount({ logDir: dir, mode: 'apply' })
+  const tool = host.tools.get('finish_task')
+  const live = messages()
+  const receipt = await tool.execute(
+    { summary: 'item without spill' },
+    { agent: { id: 's-p3', session: { id: 's-p3', deriveMessages: () => live } } },
+  )
+  assert.match(receipt, /已完成：item without spill/)
+  assert.match(receipt, /本项 1 条结果/, 'the fold still reports what it claimed')
+  assert.doesNotMatch(receipt, /原文：/, 'no locator when the file could not be written')
+})
+
+test('64. spill keeps only the newest files', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', spillKeepFiles: 2 })
+  const tool = host.tools.get('finish_task')
+  const live = messages()
+  for (let round = 0; round < 3; round += 1) {
+    live.push({
+      id: 'a-keep-' + round, role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'c-keep-' + round, name: 'run_code', arguments: {} }],
+    })
+    live.push({
+      id: 'r-keep-' + round, role: 'tool', toolCallId: 'c-keep-' + round, isError: false,
+      source: { kind: 'tool', callId: 'c-keep-' + round },
+      content: [textBlock('round ' + round + ' ' + 'x'.repeat(600))],
+    })
+    await tool.execute(
+      { summary: 'round ' + round },
+      { agent: { id: 's-p4', session: { id: 's-p4', deriveMessages: () => live } } },
+    )
+  }
+  const folder = join(dir, 'spill', 's-p4')
+  const files = readdirSync(folder).filter((name) => name.endsWith('.json'))
+  assert.equal(files.length, 2, 'rotation keeps spillKeepFiles: ' + files.join(','))
+})
+test('a string argument is treated as the summary, with a loud warning (measured 0.1.5 no-op)', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = messages()
+  const reply = await host.tools.get('finish_task').execute('把窗口拖到左边', {
+    agent: { id: 's-str', session: { id: 's-str', deriveMessages: () => list } },
+  })
+  assert.match(reply, /已完成：把窗口拖到左边/)
+  assert.match(reply, /参数是字符串/)
+  const marks = readJsonl(marksFileFor(dir))
+  assert.equal(marks.length, 1, 'the call really recorded a boundary instead of a query')
+  assert.equal(marks[0].summary, '把窗口拖到左边')
+  assert.ok(readJsonl(logFileFor(dir, 'log-s-str')).some((line) => line.kind === 'coerce-args'))
+})
+
+test('work behind the latest user message is reported; includePrevious needs a boundary anchor', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = [
+    { id: 'u-old', role: 'user', source: { kind: 'user' }, content: [textBlock('do the long task')] },
+    { id: 'a-1', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c1', name: 'run_code', arguments: {} }] },
+    { id: 'r-1', role: 'tool', toolCallId: 'c1', source: { kind: 'tool', callId: 'c1' }, content: [image(180000)] },
+    { id: 'u-new', role: 'user', source: { kind: 'user' }, content: [textBlock('now write the report')] },
+    { id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c2', name: 'run_code', arguments: {} }] },
+    { id: 'r-2', role: 'tool', toolCallId: 'c2', source: { kind: 'tool', callId: 'c2' }, content: [textBlock('report written')] },
+  ]
+  const exec = { agent: { id: 's-acr', session: { id: 's-acr', deriveMessages: () => list } } }
+
+  const plain = await host.tools.get('finish_task').execute({ summary: 'report' }, exec)
+  assert.match(plain, /本项 1 条结果/, 'only the result after the new user message is claimable')
+
+  const hint = await host.tools.get('finish_task').execute({}, exec)
+  assert.match(hint, /最近一条用户消息之前/, 'the unreachable work is named, not silently dropped')
+  assert.match(hint, /锚点/, 'and the reason it cannot be reached is explained')
+
+  // No mark was made before the user spoke, so this older screenshot cannot be
+  // attributed to this item: crossing would let the new summary impersonate it.
+  const replied = await host.tools.get('finish_task').execute({ summary: 'long task', includePrevious: true }, exec)
+  assert.match(replied, /已完成：long task/)
+  const marks = readJsonl(marksFileFor(dir))
+  assert.equal(marks[marks.length - 1].images, 0, 'without an anchor the older screenshot is NOT claimed')
+})
+
+test('the reminder teaches the object form and adds a size bucket past 1 MB', () => {
+  const small = mount({ logDir: newDir(), mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const smallList = messages() // one 180 KB screenshot
+  small.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-mb1', messages: smallList }, () => 'NEXT')
+  const smallText = small.contextProvider().text({ agent: { session: { id: 's-mb1' } } })
+  assert.match(smallText, /finish_task\(\{ summary:/)
+  assert.equal(smallText.includes('MB'), false, 'below 1 MB the text stays quiet about size')
+
+  const big = mount({ logDir: newDir(), mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const bigList = [
+    { id: 'u-big', role: 'user', source: { kind: 'user' }, content: [textBlock('look')] },
+    { id: 'a-big', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [
+      { type: 'tool-call', id: 'b1', name: 'run_code', arguments: {} },
+      { type: 'tool-call', id: 'b2', name: 'run_code', arguments: {} },
+      { type: 'tool-call', id: 'b3', name: 'run_code', arguments: {} },
+    ] },
+    { id: 'r-b1', role: 'tool', toolCallId: 'b1', source: { kind: 'tool', callId: 'b1' }, content: [{ type: 'image', attachment: { bytes: 900000, width: 2560, height: 1600 } }] },
+    { id: 'r-b2', role: 'tool', toolCallId: 'b2', source: { kind: 'tool', callId: 'b2' }, content: [{ type: 'image', attachment: { bytes: 900000, width: 2560, height: 1600 } }] },
+    { id: 'r-b3', role: 'tool', toolCallId: 'b3', source: { kind: 'tool', callId: 'b3' }, content: [{ type: 'image', attachment: { bytes: 900000, width: 2560, height: 1600 } }] },
+  ]
+  big.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-mb2', messages: bigList }, () => 'NEXT')
+  const bigText = big.contextProvider().text({ agent: { session: { id: 's-mb2' } } })
+  assert.match(bigText, /1 万级 token/, 'the saving band gives urgency without a per-screenshot number')
+  assert.ok(!/\d+ 张截图|\d+ 条结果/.test(bigText), 'no exact counts: they change on every result')
+})
+
+test('a mark file written in the old callId:hash format still sweeps (S2 migration)', async () => {
+  const dir = newDir()
+  const list = [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+    { id: 'a-1', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c9', name: 'run_code', arguments: {} }] },
+    { id: 'r-1', role: 'tool', toolCallId: 'c9', source: { kind: 'tool', callId: 'c9' }, content: [image(120000)] },
+  ]
+  // what 0.1.6 wrote: callId + ':' + sha8(content)
+  const { writeFileSync } = await import('node:fs')
+  writeFileSync(
+    join(dir, 'marks-legacy-00000000.jsonl'),
+    JSON.stringify({
+      v: 1, sessionId: 's-leg', at: 1, summary: 'old item', keep: false,
+      resultKeys: ['c9:1a2b3c4d'], lastCallId: 'c9', trimmed: 0, images: 1, bytes: 120000, mode: 'apply',
+    }) + '\n',
+    'utf8',
+  )
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  let captured = null
+  host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-leg', messages: list },
+    () => 'NEXT',
+  )
+  assert.ok(captured, 'the legacy mark still matches after the key migration')
+  assert.match(captured.messages[2].content[0].text, /\[已完成\] old item/)
+})
+
+test('the receipt says what was folded and that a re-read is the way back (A11)', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+    { id: 'a-1', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [
+      { type: 'tool-call', id: 'c1', name: 'run_code', arguments: {} },
+      { type: 'tool-call', id: 'c2', name: 'run_code', arguments: {} },
+    ] },
+    { id: 'r-1', role: 'tool', toolCallId: 'c1', source: { kind: 'tool', callId: 'c1' }, content: [image(180000)] },
+    { id: 'r-2', role: 'tool', toolCallId: 'c2', source: { kind: 'tool', callId: 'c2' }, content: [textBlock('x'.repeat(9000))] },
+  ]
+  const reply = await host.tools.get('finish_task').execute({ summary: '看桌面并读文件' }, {
+    agent: { id: 's-a11', session: { id: 's-a11', deriveMessages: () => list } },
+  })
+  assert.match(reply, /已完成：看桌面并读文件/)
+  assert.match(reply, /折掉 \d+ 条结果/, 'the receipt names how many results left the request')
+  assert.match(reply, /张截图/, 'and how many of them were screenshots')
+  assert.match(reply, /重读 \/ 重跑/, 'and how to get the content back')
+})
+
+test('the compaction request is never rewritten (G1)', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = messages()
+  await host.tools.get('finish_task').execute({ summary: 'item' }, {
+    agent: { id: 's-cp', session: { id: 's-cp', deriveMessages: () => list } },
+  })
+  let adapterCalls = 0
+  let nextCalled = 0
+  const returned = host.streamListener().call(
+    { adapterStream: () => { adapterCalls += 1; return 'STREAM' } },
+    { sessionId: 's-cp', messages: list, purpose: 'compaction' },
+    () => { nextCalled += 1; return 'NEXT' },
+  )
+  assert.equal(returned, 'NEXT', 'compaction sees the real content')
+  assert.equal(nextCalled, 1)
+  assert.equal(adapterCalls, 0, 'the summary must not be built from [已完成] markers')
+})
+
+test('the receipt admits when the per-mark cap left older results behind (S4)', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, maxResultsPerMark: 1 })
+  const list = [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+    { id: 'a-1', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [
+      { type: 'tool-call', id: 'c1', name: 'run_code', arguments: {} },
+      { type: 'tool-call', id: 'c2', name: 'run_code', arguments: {} },
+    ] },
+    { id: 'r-1', role: 'tool', toolCallId: 'c1', source: { kind: 'tool', callId: 'c1' }, content: [image(90000)] },
+    { id: 'r-2', role: 'tool', toolCallId: 'c2', source: { kind: 'tool', callId: 'c2' }, content: [image(90000)] },
+  ]
+  const reply = await host.tools.get('finish_task').execute({ summary: 'two shots' }, {
+    agent: { id: 's-cap', session: { id: 's-cap', deriveMessages: () => list } },
+  })
+  assert.match(reply, /超过单次上限/, 'a silent trim would look like everything was closed')
+})
+test('0.1.11: the nudge rides the newest tool result, even before any mark exists', () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, remindMinResults: 1, remindMinBytes: 2048 })
+  const list = messages()
+  let captured = null
+  const runtime = { adapterStream: (options) => { captured = options; return 'STREAM' } }
+  let nextCalled = 0
+  const returned = host.streamListener().call(runtime, { sessionId: 's-hint', messages: list }, () => {
+    nextCalled += 1
+    return 'NEXT'
+  })
+  assert.equal(returned, 'STREAM', 'the tail hint alone still needs a dispatched request')
+  assert.equal(nextCalled, 0)
+  assert.ok(captured, 'adapter received the hinted request')
+  assert.notEqual(captured.messages, list, 'a copy, never the input array')
+  const tail = captured.messages[2].content
+  assert.equal(captured.messages[2].role, 'tool')
+  assert.equal(tail.length, 3, 'one extra text block on the newest result')
+  assert.match(tail[2].text, /1 条\//)
+  assert.match(tail[2].text, /finish_task/)
+  assert.equal(list[2].content.length, 2, 'input not mutated')
+
+  // observe mode is a dry run: no rewrite, no hint
+  const observer = mount({ logDir: newDir(), mode: 'observe', remindMinResults: 1, remindMinBytes: 2048 })
+  let observedNext = 0
+  const returnedObserve = observer.streamListener().call(
+    { adapterStream: () => { throw new Error('observe must not dispatch') } },
+    { sessionId: 's-hint', messages: list },
+    () => { observedNext += 1; return 'NEXT' },
+  )
+  assert.equal(returnedObserve, 'NEXT')
+  assert.equal(observedNext, 1)
+})
+
+test('0.1.11: after an item is folded the hint is gone and the result is the one-line summary', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, remindMinResults: 1, remindMinBytes: 2048 })
+  const list = messages()
+  await host.tools.get('finish_task').execute({ summary: '截了屏并确认' }, {
+    agent: { id: 's-2', session: { id: 's-2', deriveMessages: () => list } },
+  })
+  let captured = null
+  host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-2', messages: list },
+    () => 'NEXT',
+  )
+  const folded = captured.messages[2].content
+  assert.equal(folded.length, 1, 'folded result carries only the summary line')
+  assert.match(folded[0].text, /^\[已完成\] 截了屏并确认/)
+  assert.ok(!JSON.stringify(captured.messages).includes('〔本项'), 'nothing pending -> no tail hint')
+})
+
+test('0.1.12: a later mark claims the step produced before a mid-item user interjection', async () => {
+  const mk = (id, callId) => ({ id, role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: callId, name: 'run_code', arguments: {} }] })
+  const res = (callId, text) => ({ id: 'r-' + callId, role: 'tool', toolCallId: callId, isError: false,
+    source: { kind: 'tool', callId }, content: [textBlock(text)] })
+  const list = [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+    mk('a-1', 'c1'), res('c1', 'x'.repeat(2000)),
+  ]
+  const host = mount({ logDir: newDir(), mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const tool = host.tools.get('finish_task')
+  const ctx = { agent: { id: 's-cross', session: { id: 's-cross', deriveMessages: () => list } } }
+  await tool.execute({ summary: '第一步' }, ctx)                      // mark1 anchors at c1
+  list.push(mk('a-2', 'c2'), res('c2', 'y'.repeat(2000)))             // produced before the interjection
+  list.push({ id: 'u-2', role: 'user', source: { kind: 'user' }, content: [textBlock('steer')] })
+  list.push(mk('a-3', 'c3'), res('c3', 'z'.repeat(2000)))
+  const second = await tool.execute({ summary: '插话后继续' }, ctx)
+  assert.match(second, /2 条结果/, 'c2 (before the interjection) and c3 both belong to this item: ' + second)
+
+  let captured = null
+  host.streamListener().call({ adapterStream: (o) => { captured = o; return 'STREAM'; } },
+    { sessionId: 's-cross', messages: list }, () => 'NEXT')
+  for (const index of [2, 4, 7]) {
+    assert.match(captured.messages[index].content[0].text, /^\[已完成\]/, 'result ' + index + ' folded')
+  }
+})
+
+test('0.1.12: with crossUserMessages off the interrupted step stays stranded', async () => {
+  const mk = (id, callId) => ({ id, role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: callId, name: 'run_code', arguments: {} }] })
+  const res = (callId, text) => ({ id: 'r-' + callId, role: 'tool', toolCallId: callId, isError: false,
+    source: { kind: 'tool', callId }, content: [textBlock(text)] })
+  const list = [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+    mk('a-1', 'c1'), res('c1', 'x'.repeat(2000)),
+  ]
+  const host = mount({ logDir: newDir(), mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, crossUserMessages: false })
+  const tool = host.tools.get('finish_task')
+  const ctx = { agent: { id: 's-strict', session: { id: 's-strict', deriveMessages: () => list } } }
+  await tool.execute({ summary: '第一步' }, ctx)
+  list.push(mk('a-2', 'c2'), res('c2', 'y'.repeat(2000)))
+  list.push({ id: 'u-2', role: 'user', source: { kind: 'user' }, content: [textBlock('steer')] })
+  list.push(mk('a-3', 'c3'), res('c3', 'z'.repeat(2000)))
+  const second = await tool.execute({ summary: '插话后继续' }, ctx)
+  assert.match(second, /1 条结果/, 'off means the old behaviour: only c3: ' + second)
+})
+
+test('0.1.12: every hinted request leaves a hint line in the plugin log', () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, remindMinResults: 1, remindMinBytes: 2048 })
+  const list = messages()
+  host.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-hintlog', messages: list }, () => 'NEXT')
+  const lines = readJsonl(logFileFor(dir, 'log-s'))
+  const hint = lines.find((line) => line.kind === 'hint')
+  assert.ok(hint, 'a hint event was written: ' + JSON.stringify(lines.map((l) => l.kind)))
+  assert.equal(hint.results, 1)
+  assert.equal(hint.streak, 1)
+  assert.ok(hint.saveTokens > 0)
+})
+
+test('0.1.13: a request no mark can match must still carry the tail hint', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, remindMinResults: 1, remindMinBytes: 512 })
+  const list = messages()
+  const ctx = { agent: { id: 's-nokey', session: { id: 's-nokey', deriveMessages: () => list } } }
+  // keep:true records a boundary but is never swept -> nothing can match on the next request
+  await host.tools.get('finish_task').execute({ summary: '留个锚点', keep: true }, ctx)
+  list.push({ id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c2', name: 'run_code', arguments: {} }] })
+  list.push({ id: 'r-2', role: 'tool', toolCallId: 'c2', isError: false,
+    source: { kind: 'tool', callId: 'c2' }, content: [textBlock('w'.repeat(4000))] })
+
+  let captured = null
+  const returned = host.streamListener().call(
+    { adapterStream: (o) => { captured = o; return 'STREAM'; } },
+    { sessionId: 's-nokey', messages: list },
+    () => 'NEXT',
+  )
+  assert.equal(returned, 'STREAM', 'before 0.1.13 this returned NEXT and the nudge never left')
+  assert.ok(captured, 'the hinted request was dispatched')
+  const tailText = captured.messages[captured.messages.length - 1].content.slice(-1)[0].text
+  assert.match(tailText, /^！先 finish_task：1 条\//)
+
+  const lines = readJsonl(logFileFor(dir, 'log-s'))
+  assert.ok(lines.some((l) => l.kind === 'skip' && l.reason === 'no-key-match'), 'the skip is still recorded')
+  const hint = lines.find((l) => l.kind === 'hint')
+  assert.ok(hint, 'and the hint is logged: ' + JSON.stringify(lines.map((l) => l.kind)))
+  assert.equal(hint.results, 1)
+})
+
+test('50. the runtime-context reminder is opt-in: the default registers no section', async () => {
+  assert.equal(DEFAULTS.contextReminder, false, 'shipped default keeps the snapshot stable')
+  const off = mount({ logDir: newDir(), mode: 'apply', contextReminder: false })
+  assert.equal(off.contextProvider(), undefined, 'no context section is registered')
+  const on = mount({ logDir: newDir(), mode: 'apply', contextReminder: true })
+  assert.equal(typeof on.contextProvider()?.text, 'function', 'the old channel can be switched back on')
+})
+
+test('51. a compaction that destroys the boundary still produces the nudge', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply' })
+  const tool = host.tools.get('finish_task')
+  const live = messages()
+  await tool.execute(
+    { summary: 'an item from before the compaction' },
+    { agent: { id: 's-b', session: { id: 's-b', deriveMessages: () => live } } },
+  )
+
+  // The history was rebuilt: the anchored call id c1 is gone, so nothing is claimable.
+  const rebuilt = [
+    { id: 'u-2', role: 'user', source: { kind: 'user' }, content: [textBlock('go on')] },
+    {
+      id: 'a-9',
+      role: 'assistant',
+      source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'c9', name: 'run_code', arguments: {} }],
+    },
+    {
+      id: 'r-9',
+      role: 'tool',
+      toolCallId: 'c9',
+      isError: false,
+      source: { kind: 'tool', callId: 'c9' },
+      content: [textBlock('x'.repeat(4000))],
+    },
+  ]
+  let captured = null
+  const returned = host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-b', messages: rebuilt },
+    () => 'NEXT',
+  )
+  assert.equal(returned, 'STREAM', 'the nudge goes out instead of staying silent')
+  const last = captured.messages[captured.messages.length - 1]
+  assert.match(JSON.stringify(last.content), /finish_task/, 'the hint still rides the newest result')
+})
+
+test('59. the runtime-context snapshot at the tail does not hide the re-anchor nudge', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply' })
+  const tool = host.tools.get('finish_task')
+  const live = messages()
+  await tool.execute(
+    { summary: 'an item from before the restart' },
+    { agent: { id: 's-c', session: { id: 's-c', deriveMessages: () => live } } },
+  )
+  // Exactly the shape a real request has after a restart: the anchored call id is gone AND
+  // the request ends with a user-role runtime-context snapshot. Counting "results since the
+  // human turn" by breaking on any user role returned 0 here, so 0.1.15's re-anchor line
+  // never left the process (measured: 0 hints after the restart).
+  const rebuilt = [
+    { id: 'u-3', role: 'user', source: { kind: 'user' }, content: [textBlock('go on')] },
+    {
+      id: 'a-8',
+      role: 'assistant',
+      source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'c8', name: 'run_code', arguments: {} }],
+    },
+    {
+      id: 'r-8',
+      role: 'tool',
+      toolCallId: 'c8',
+      isError: false,
+      source: { kind: 'tool', callId: 'c8' },
+      content: [textBlock('x'.repeat(4000))],
+    },
+    {
+      id: 'u-ctx',
+      role: 'user',
+      source: { kind: 'runtime-context', form: 'snapshot', sections: [] },
+      content: [textBlock('Current working directory: "C:\\work".')],
+    },
+  ]
+  let captured = null
+  const returned = host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-c', messages: rebuilt },
+    () => 'NEXT',
+  )
+  assert.equal(returned, 'STREAM', 'the re-anchor nudge goes out even though a snapshot ends the request')
+  // The hint rides the newest TOOL result; the runtime-context snapshot stays last and must
+  // not be touched (it is rebuilt by the host, and rewriting it would churn the tail).
+  const tailSnapshot = captured.messages[captured.messages.length - 1]
+  assert.equal(tailSnapshot.role, 'user')
+  assert.equal(JSON.stringify(tailSnapshot), JSON.stringify(rebuilt[rebuilt.length - 1]), 'the snapshot is untouched')
+  const withHint = captured.messages.filter((m) => m.role === 'tool' && /压缩后边界丢了/.test(JSON.stringify(m.content)))
+  assert.equal(withHint.length, 1, 'exactly one result carries the re-anchor line')
+})
+
+test('52. folding does not count its own receipt as pending work', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply' })
+  const tool = host.tools.get('finish_task')
+  const live = messages()
+  const receipt = await tool.execute(
+    { summary: 'item one' },
+    { agent: { id: 's-r', session: { id: 's-r', deriveMessages: () => live } } },
+  )
+  assert.match(receipt, /已完成：item one/)
+
+  // The next request carries that receipt as the newest tool result. Without the fix it
+  // was counted as one pending result, so every fold nagged the model to fold again.
+  live.push({
+    id: 'a-2',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c2', name: 'finish_task', arguments: {} }],
+  })
+  live.push({
+    id: 'r-2',
+    role: 'tool',
+    toolCallId: 'c2',
+    isError: false,
+    source: { kind: 'tool', callId: 'c2' },
+    content: [textBlock(receipt)],
+  })
+  const withReceipt = live
+  let captured = null
+  const returned = host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-r', messages: withReceipt },
+    () => 'NEXT',
+  )
+  assert.equal(returned, 'NEXT', 'nothing left to fold, so nothing to nag about')
+  assert.equal(captured, null, 'the request is passed through untouched')
+})
+
+
+test('55. a PTC-shaped fold receipt does not trigger another nudge', async () => {
+  const host = mount({ logDir: newDir(), mode: 'apply' })
+  const tool = host.tools.get('finish_task')
+  const live = messages()
+  const receipt = await tool.execute(
+    { summary: 'nested item' },
+    { agent: { id: 's-n', session: { id: 's-n', deriveMessages: () => live } } },
+  )
+  live.push({
+    id: 'a-n', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c-n', name: 'run_code', arguments: {} }],
+  })
+  live.push({
+    id: 'r-n', role: 'tool', toolCallId: 'c-n', isError: false, source: { kind: 'tool', callId: 'c-n' },
+    content: [textBlock(JSON.stringify({ name: 'finish_task', content: receipt }))],
+  })
+  let captured = null
+  const returned = host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-n', messages: live },
+    () => 'NEXT',
+  )
+  assert.equal(returned, 'NEXT', 'the receipt alone is not pending work')
+  assert.equal(captured, null)
+})
+
+test('61. an earlier flat receipt cannot shift the index of the one being discounted', async () => {
+  const host = mount({ logDir: newDir(), mode: 'apply' })
+  const tool = host.tools.get('finish_task')
+  const live = messages()
+  const exec = (summary) => tool.execute(
+    { summary },
+    { agent: { id: 's-i', session: { id: 's-i', deriveMessages: () => live } } },
+  )
+
+  // Fold 1 on a FLAT host: its receipt is a bare "已完成：…" result, which the scan filter drops.
+  const receipt1 = await exec('first item')
+  live.push({
+    id: 'a-i1', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c-i1', name: 'finish_task', arguments: {} }],
+  })
+  live.push({
+    id: 'r-i1', role: 'tool', toolCallId: 'c-i1', isError: false, source: { kind: 'tool', callId: 'c-i1' },
+    content: [textBlock(receipt1)],
+  })
+
+  // Fold 2 in the PTC shape: real program output, the receipt, and the host's own tail line.
+  const receipt2 = await exec('second item')
+  live.push({
+    id: 'a-i2', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c-i2', name: 'run_code', arguments: {} }],
+  })
+  live.push({
+    id: 'r-i2', role: 'tool', toolCallId: 'c-i2', isError: false, source: { kind: 'tool', callId: 'c-i2' },
+    content: [textBlock('results ok\n' + receipt2 + '\nFile sandbox: workspace-write; enforcement: partial.')],
+  })
+
+  let captured = null
+  const returned = host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-i', messages: live },
+    () => 'NEXT',
+  )
+  // Dropping r-i1 (the flat receipt) shifts every later index by one. Measured live: that made
+  // the discount look at the wrong message and skip, so the request nagged "1 条/603B" for a
+  // receipt that was alone in its result.
+  assert.equal(returned, 'NEXT', 'nothing cleanable and nothing to nag about')
+  assert.equal(captured, null, 'the second receipt is discounted, so no nudge goes out')
+})
+
+test('60. the receipt is discounted on EVERY later request, not just the next one', async () => {
+  const host = mount({ logDir: newDir(), mode: 'apply' })
+  const tool = host.tools.get('finish_task')
+  const live = messages()
+  const receipt = await tool.execute(
+    { summary: 'lingering receipt' },
+    { agent: { id: 's-l', session: { id: 's-l', deriveMessages: () => live } } },
+  )
+  live.push({
+    id: 'a-l', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c-l', name: 'run_code', arguments: {} }],
+  })
+  live.push({
+    id: 'r-l', role: 'tool', toolCallId: 'c-l', isError: false, source: { kind: 'tool', callId: 'c-l' },
+    content: [textBlock(JSON.stringify({ name: 'finish_task', content: receipt }))],
+  })
+  // The receipt is a tool result that STAYS in the request until it is folded. Measured in the
+  // replay harness: a one-shot discount made the second request count it again ("2 条/543B").
+  for (const round of ['first', 'second', 'third']) {
+    let captured = null
+    const returned = host.streamListener().call(
+      { adapterStream: (options) => { captured = options; return 'STREAM' } },
+      { sessionId: 's-l', messages: live },
+      () => 'NEXT',
+    )
+    assert.equal(returned, 'NEXT', 'the receipt alone is never pending work (' + round + ' request)')
+    assert.equal(captured, null, 'nothing to rewrite and nothing to nag about (' + round + ')')
+  }
+})
+
+test('56. real output travelling with the receipt still gets the nudge', async () => {
+  const host = mount({ logDir: newDir(), mode: 'apply' })
+  const tool = host.tools.get('finish_task')
+  const live = messages()
+  const receipt = await tool.execute(
+    { summary: 'item with output' },
+    { agent: { id: 's-o', session: { id: 's-o', deriveMessages: () => live } } },
+  )
+  live.push({
+    id: 'a-o', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c-o', name: 'run_code', arguments: {} }],
+  })
+  live.push({
+    id: 'r-o', role: 'tool', toolCallId: 'c-o', isError: false, source: { kind: 'tool', callId: 'c-o' },
+    content: [textBlock(JSON.stringify({ name: 'finish_task', content: receipt }) + '\n' + 'z'.repeat(4000))],
+  })
+  let captured = null
+  const returned = host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-o', messages: live },
+    () => 'NEXT',
+  )
+  assert.equal(returned, 'STREAM', 'a real payload next to the receipt is still work')
+  assert.match(JSON.stringify(captured.messages), /1 条/, 'counted once, with the receipt discounted')
+})
+
+test('57. output next to the receipt that would fold to nothing does not nag', async () => {
+  const host = mount({ logDir: newDir(), mode: 'apply' })
+  const tool = host.tools.get('finish_task')
+  const live = messages()
+  const receipt = await tool.execute(
+    { summary: 'tiny leftover' },
+    { agent: { id: 's-t', session: { id: 's-t', deriveMessages: () => live } } },
+  )
+  live.push({
+    id: 'a-t', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c-t', name: 'run_code', arguments: {} }],
+  })
+  // 100 B of real output is below minBytes, so a fold of it releases nothing. Nagging here
+  // is what produced the 62% empty folds measured in a real window.
+  live.push({
+    id: 'r-t', role: 'tool', toolCallId: 'c-t', isError: false, source: { kind: 'tool', callId: 'c-t' },
+    content: [textBlock(JSON.stringify({ name: 'finish_task', content: receipt }) + '\n' + 'z'.repeat(100))],
+  })
+  let captured = null
+  const returned = host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-t', messages: live },
+    () => 'NEXT',
+  )
+  assert.equal(returned, 'NEXT', 'a fold of this would change nothing')
+  assert.equal(captured, null)
+})
+
+test('58. a receipt carrying JSON-escaped characters is still recognised', async () => {
+  const host = mount({ logDir: newDir(), mode: 'apply' })
+  const tool = host.tools.get('finish_task')
+  const live = messages()
+  // A summary with a quote and a backslash makes the raw text differ from its JSON form,
+  // which is the only form the PTC dispatch actually carries.
+  const receipt = await tool.execute(
+    { summary: 'quote " and \\ backslash' },
+    { agent: { id: 's-e', session: { id: 's-e', deriveMessages: () => live } } },
+  )
+  assert.match(receipt, /quote " and \\ backslash/)
+  live.push({
+    id: 'a-e', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c-e', name: 'run_code', arguments: {} }],
+  })
+  live.push({
+    id: 'r-e', role: 'tool', toolCallId: 'c-e', isError: false, source: { kind: 'tool', callId: 'c-e' },
+    content: [textBlock(JSON.stringify({ name: 'finish_task', content: receipt }))],
+  })
+  let captured = null
+  const returned = host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-e', messages: live },
+    () => 'NEXT',
+  )
+  assert.equal(returned, 'NEXT', 'the escaped receipt is the same receipt')
+  assert.equal(captured, null)
+})
