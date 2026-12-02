@@ -1437,3 +1437,44 @@ test('59. the nudge needs a foldable result AND remindMinBytes of pending (0.1.2
   assert.equal(call([...base, ...pair(1, 4000), ...pair(2, 4000)], 's-g3'), 'NEXT',
     'bytes alone do not justify a nudge')
 })
+
+test('60. every request logs a dispatch record with the size it actually sent (0.1.24)', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const shot = (id) => ({
+    id: 'r-' + id,
+    role: 'tool',
+    toolCallId: id,
+    isError: false,
+    source: { kind: 'tool', callId: id },
+    content: [textBlock('shot ' + id), image(600000)],
+  })
+  const call = (id) => ({
+    id: 'a-' + id,
+    role: 'assistant',
+    source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id, name: 'run_code', arguments: {} }],
+  })
+  const list = [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+    call('c1'), shot('c1'), call('c2'), shot('c2'),
+  ]
+  await host.tools.get('finish_task').execute({ summary: 'done' }, {
+    agent: { id: 's-d', session: { id: 's-d', deriveMessages: () => list } },
+  })
+  const listener = host.streamListener()
+  // The same request twice: 'sweep' is de-duplicated by fingerprint, 'dispatch' must not be,
+  // or it could not be joined with one usage sample per request.
+  listener.call({ adapterStream: () => 'STREAM' }, { sessionId: 's-d', messages: list }, () => 'NEXT')
+  listener.call({ adapterStream: () => 'STREAM' }, { sessionId: 's-d', messages: list }, () => 'NEXT')
+  const lines = readJsonl(logFileFor(dir, 'log-s-d'))
+  const dispatches = lines.filter((line) => line.kind === 'dispatch')
+  assert.equal(dispatches.length, 2, 'one record per request')
+  assert.equal(lines.filter((line) => line.kind === 'sweep').length, 1, 'sweep stays de-duplicated')
+  assert.equal(dispatches[0].mode, 'apply')
+  assert.equal(dispatches[0].messages, list.length, 'the record says how many messages were sent')
+  assert.ok(dispatches[0].results > 0, 'and how many results it folded')
+  assert.ok(dispatches[0].bytesBefore > 0 && dispatches[0].bytesAfter > 0)
+  assert.ok(dispatches[0].bytesAfter < dispatches[0].bytesBefore, 'the sent list is smaller than the raw one')
+  assert.equal(dispatches[0].saveBytes, dispatches[0].bytesBefore - dispatches[0].bytesAfter)
+})
