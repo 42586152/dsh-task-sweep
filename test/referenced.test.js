@@ -51,7 +51,7 @@ const sweepConfig = (over = {}) => resolveConfig({ keepRecentResults: 0, ...over
 
 const bigText = (head, filler) => textBlock(head + '\n' + filler.repeat(1200))
 
-const PATH = 'C:\\work\\dsh-task-sweep\\lib\\index.js'
+const PATH = 'E:\\dsh\\plugins\\dsh-task-sweep\\lib\\index.js'
 
 const foldedCallIds = (plan) => plan.cleaned.map((entry) => entry.callId)
 

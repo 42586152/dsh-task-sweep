@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { apply } from '../lib/index.js'
-import { DEFAULTS } from '../lib/rewrite.js'
+import { DEFAULTS, REASONING_MARK } from '../lib/rewrite.js'
 
 const image = (bytes) => ({
   type: 'image',
@@ -1477,4 +1477,52 @@ test('60. every request logs a dispatch record with the size it actually sent (0
   assert.ok(dispatches[0].bytesBefore > 0 && dispatches[0].bytesAfter > 0)
   assert.ok(dispatches[0].bytesAfter < dispatches[0].bytesBefore, 'the sent list is smaller than the raw one')
   assert.equal(dispatches[0].saveBytes, dispatches[0].bytesBefore - dispatches[0].bytesAfter)
+})
+
+const thinkingTurn = (n) => ({
+  role: 'assistant',
+  content: [
+    { type: 'reasoning', text: 'r'.repeat(2000 + n), signature: 'reasoning_content' },
+    { type: 'text', text: 'step ' + n },
+  ],
+})
+const thinkingSession = (turns) => [
+  { role: 'user', content: [{ type: 'text', text: 'go' }] },
+  ...Array.from({ length: turns }, (_, i) => thinkingTurn(i)),
+]
+
+test('0.2.1 folds earlier thinking with no mark at all and persists the frontier', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentReasoning: 2, reasoningMinBytes: 100 })
+  const list = thinkingSession(5)
+
+  let captured = null
+  const runtime = { adapterStream: (options) => { captured = options; return 'STREAM' } }
+  const returned = host.streamListener().call(runtime, { sessionId: 's-r', messages: list }, () => 'NEXT')
+  assert.equal(returned, 'STREAM', 'the rewritten request went to the adapter')
+  assert.ok(captured, 'the adapter received a request')
+  assert.equal(captured.messages[1].content[0].text, list[1].content[0].text, 'the frozen backlog is untouched')
+  assert.equal(captured.messages[3].content[0].text, REASONING_MARK, 'the expiring turn is folded')
+  assert.equal(captured.messages[3].content[0].signature, 'reasoning_content', 'the signature survives')
+  assert.equal(captured.messages[5].content[0].text, list[5].content[0].text, 'the keep window is whole')
+  assert.equal(list[3].content[0].text, 'r'.repeat(2002), 'the input array was not mutated')
+
+  const state = JSON.parse(readFileSync(join(dir, 'reasoning-s-r.json'), 'utf8'))
+  assert.equal(state.frontier, 2, 'the backlog edge is on disk')
+
+  const lines = readJsonl(logFileFor(dir, 'log-s-r'))
+  const sent = lines.filter((line) => line.kind === 'dispatch')
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].reasoning, 1)
+  assert.ok(sent[0].bytesAfter < sent[0].bytesBefore)
+
+  // One more assistant turn: only the newly expired turn is added, the earlier fold is reused.
+  const longer = thinkingSession(6)
+  let second = null
+  const runtime2 = { adapterStream: (options) => { second = options; return 'STREAM' } }
+  host.streamListener().call(runtime2, { sessionId: 's-r', messages: longer }, () => 'NEXT')
+  assert.equal(second.messages[3].content[0].text, REASONING_MARK, 'still folded')
+  assert.equal(second.messages[4].content[0].text, REASONING_MARK, 'the newly expired turn folded too')
+  assert.equal(JSON.stringify(second.messages[3]), JSON.stringify(captured.messages[3]), 'byte-identical across requests')
+  assert.equal(second.messages[6].content[0].text, longer[6].content[0].text, 'the keep window is whole again')
 })
