@@ -125,10 +125,13 @@ test('foldReasoning false turns the channel off without touching anything', () =
   assert.equal(plan.frontier, undefined)
 })
 
-test('a frontier past the edge is clamped instead of folding the keep window', () => {
+test('a stale frontier never folds into the keep window', () => {
   const messages = reply(3)
   const plan = planReasoning(messages, cfg(), { reasoningFrontier: 99 })
-  assert.equal(plan.map.size, 0, 'edge is 1, so the range is empty')
+  assert.equal(plan.frontier, 0, 'the stale anchor is reset, not clamped to a dead value')
+  assert.deepEqual([...plan.map.keys()], [1], 'only the turn outside the window is touched')
+  assert.equal(thinking([{ ...messages[2], content: plan.map.get(2) || messages[2].content }])[0], messages[2].content[0].text)
+  assert.equal(thinking([{ ...messages[3], content: plan.map.get(3) || messages[3].content }])[0], messages[3].content[0].text)
 })
 
 test('observe mode reports the saving but hands back the original request', () => {
@@ -148,4 +151,17 @@ test('apply mode folds reasoning with no mark at all, and the saving is the real
   assert.equal(plan.stats.saveBytes, plan.stats.bytesBefore - plan.stats.bytesAfter)
   assert.ok(plan.stats.bytesAfter < plan.stats.bytesBefore)
   assert.equal(plan.stats.saveTokens, plan.stats.saveImageTokens + plan.stats.saveTextTokens)
+})
+
+test('compaction resets the frontier instead of stalling the channel forever', () => {
+  // The window shrank under the persisted edge: frontier 71, edge 1. A clamp would leave an
+  // empty range and stop folding for good, so the anchor restarts at the tail and is persisted.
+  const shrunk = reply(3)
+  const plan = planReasoning(shrunk, cfg(), { reasoningFrontier: 71 })
+  assert.equal(plan.frontier, 0, 'the anchor is reset, not clamped to a dead value')
+  assert.equal(plan.stats.reasoningReset, 1, 'the reset is reported')
+  assert.equal(plan.stats.reasoningSwept, 1, 'the eligible turn in the new window is folded')
+  const later = planReasoning(reply(4), cfg(), { reasoningFrontier: 0 })
+  assert.equal(later.stats.reasoningSwept, 2, 'and folding keeps working after the reset')
+  assert.equal(later.stats.reasoningReset, 0)
 })

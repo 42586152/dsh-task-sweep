@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-sweep",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "Task-level context sweep for DeepSeek Harness: when one item of a multi-step task is done, replace that item's tool results (screenshots especially) in the OUTGOING request with one line of text. The session log is never modified. Default mode is observe.",
   "keywords": [
