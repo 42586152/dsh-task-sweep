@@ -683,3 +683,32 @@ test('44. pendingHint escalates its wording once the model has ignored it', () =
   assert.ok(nagged.length <= 45, 'still one short line: ' + nagged.length + ' -> ' + nagged)
   assert.ok(Buffer.byteLength(nagged, 'utf8') <= 90, 'still a tail line: ' + Buffer.byteLength(nagged, 'utf8') + ' B')
 })
+
+test('45. a failed tool result is never pending work, but it still anchors the item (C12)', () => {
+  const messages = [
+    userMessage(),
+    callMessage('c1', 'run_code'), resultMessage('c1', [image(90000)]),
+    callMessage('c2', 'run_code'), { ...resultMessage('c2', [image(90000)]), isError: true },
+  ]
+  const pending = pendingResults(messages, { claimed: new Set() })
+  assert.deepEqual(pending.entries.map((entry) => entry.callId), ['c1'], 'the failed result is not claimable')
+  assert.equal(pending.results, 1)
+  assert.equal(pending.images, 1)
+  assert.equal(pending.lastCallId, 'c2', 'it is still the anchor the next mark and fold need')
+  assert.equal(pending.errorResults, 1, 'and it is reported, never silently dropped')
+  assert.ok(pending.errorBytes > 0, 'with its own size: ' + pending.errorBytes)
+
+  // The regression this test exists for: an error-only window used to report one pending
+  // result of ~176 KB, which no fold can ever release.
+  const onlyFailed = [
+    userMessage(),
+    callMessage('c3', 'run_code'), { ...resultMessage('c3', [image(200000)]), isError: true },
+  ]
+  const empty = pendingResults(onlyFailed, { claimed: new Set() })
+  assert.equal(empty.results, 0, 'an error-only item has no pending work')
+  assert.equal(empty.bytes, 0, 'and promises no saving either')
+  assert.equal(empty.images, 0)
+  assert.equal(empty.errorResults, 1)
+  assert.equal(empty.lastCallId, 'c3', 'the anchor survives an error-only window')
+})
+

@@ -1049,8 +1049,8 @@ payoff = boundaryLost ? results : sweepable
 - 单次折叠：请求 310,628 → 297,186（−13,442），其间新增内容约 +2,098，实际减掉约 15.5 k token；
 - 一个 115 请求的窗口：折叠边界 62 次里 15 次请求下降（最大 −10,835），非折叠边界 52 次 **0 次**下降；
   以非折叠增速为基准，折叠累计净减 ≈ 28.4 k token（占末次 11.5%）。
-- **插件自报的“省”高估 3–4 倍**（自报 185 KB≈46.4 k vs 实测 15.5 k；自报 445 KB≈113.8 k vs 实测 28.4 k），
-  实际约 12–16 字节/token。文案暂不改，等 `dispatch` 样本攒够后按回归斜率统一校正。
+- ~~**插件自报的“省”高估 3–4 倍**~~ ——**已推翻**（2026-12-11 实测；当时依据：自报 185 KB≈46.4 k vs 实测 15.5 k、自报 445 KB≈113.8 k vs 实测 28.4 k），
+  原结论「实际约 12–16 字节/token、省量要除以 3–4」**作废**：接 `dispatch` 后实测 `bytesAfter` 1,140,000 / `totalTokens` 299,172 = **3.8 B/token**，插件按 4 估算准确。见 `STATUS-2026-12-02.md` §3。
 
 **测试**：100 条全绿（51 + 44 + 5）。新增测试 60：同一份消息连续派发两次 → `dispatch` 必须两条、`sweep` 只有一条；
 且 `bytesAfter < bytesBefore`、`saveBytes === bytesBefore − bytesAfter`。
@@ -1164,3 +1164,58 @@ JS 字符串是 UTF-16 码元序列，emoji 等星平面字符占**两个**码�
 **教训（可复用）**：凡是“把文本截断后存盘或发给别人”的地方，截断单位必须和字符单位对齐。
 这类缺陷**不会在本侧报错**，只会在对端炸，而且炸的是历史——修代码不能救已中招的会话，
 所以兜底要放在“写出去之前”和“读进来之后”两头，不能只修产生点。
+
+## L44 — reasoningReset 算出来却写不进日志，复位等于静默（2026-12-12 修）
+
+**现象**：L41 那个修复（压缩把 frontier 搁浅 → 复位为 0）在 `lib/rewrite.js` 里算出了
+`stats.reasoningReset`，但**没有任何日志记录它**：`dispatch` 与 `sweep` 的 payload 里都没有这个字段，
+而「没有标记」「没有匹配标记」两个分支压根不派发日志。结果是：修复本身是对的，可**修没修、什么时候修的，
+事后一条记录都查不到**——只能靠“通道突然又开始折了”反推。
+
+**为什么这条比 L41 本身还重要**：L41 的病是“折叠区间恒空、通道静默死亡”，它的隐蔽之处就在**静默**。
+一个只治症状、不留痕迹的修复，等于把这个故障从“必然静默”降到“可能静默”，仍然没法在真机日志里复盘。
+
+**修法**（`lib/index.js`）：
+1. 在 dispatch 路径上取 `const reasoningReset = stats.reasoningReset ?? 0`。
+2. 写进三处记录：`dispatch`（含 `calibration.reasoningReset` 那份）、`sweep`/`observe` 主记录、`skip`（no-key-match）。
+3. 去重指纹补上 `reasoningReset`，否则“只有复位、没有别的变化”的那次请求会被指纹判成重复而不写。
+4. 两个原本不派发的分支（`newest === null`、`matched === 0`）改成 `reasoning > 0 || reasoningReset > 0` 就派发——
+   复位可以发生在一次什么都没折的请求里，那恰恰是最需要留痕的时候。
+
+**验证**：127 条全绿（改前 124）。新增 `fake-host` 集成测试：播下过期 frontier（`frontier: 71` 而窗口只有 5 条），
+触发压缩式收缩，然后断言 ① 落盘的 frontier 已复位为 0、② `log-*.jsonl` 里 `dispatch` 记录的
+`reasoningReset === 1`、③ 紧接着一次正常请求的 `reasoningReset === 0` 且字段**照写不省**（缺字段与 0 是两回事）。
+真机复跑确认：`dispatch` 行里能直接 grep 到 `"reasoningReset":1`。
+
+**教训**：凡是“自己修自己”的兜底，必须留下**可 grep 的证据**。复位、降级、跳过这类分支如果只在内存里发生，
+就等于没发生——L41 的教训是“别让通道静默死亡”，L44 的教训是“别让复活静默发生”。
+
+
+## L43 — 有「失败的工具结果」时，pending 计数把它算进去了（2026-12-12 修）
+
+**现象**（真窗口 + 夹具双向复现）：`finish_task` 查询说「1 条结果（约 176 KB），但都低于清理门槛（minBytes / cleanLargeText）」。
+176 KB 根本不“低”——真正原因是那条结果是 `isError: true`，而 `planToolFold` 自己就有 isError 检查、**永远不会折它**。
+错在 `scanResults` 把这种结果也当成 pending 收进了 `entries`。
+
+**为什么危害不止文案**：`nudgeWorthIt(counts)` 吃的正是 `pending.results` / `pending.bytes`（两通道共用），
+于是失败结果既能让字节门槛过线（催一次**折不了**的阶），也会在混合窗口里把条数和字节数一起虚高。
+实测混合窗口（1 失败 + 1 成功，各 176 KB）：尾部提示说「2 条/352KB」，实际只有 1 条约 176 KB 可折。
+
+**修法**（`lib/rewrite.js` + `lib/index.js`）：
+1. `scanResults` 遇 `message.isError === true`：**不**收进 `entries`，但**仍**参与 `lastCallId` 锚点计算
+   （那行在循环里先于重排执行），并单独收进 `errors[]`，返回 `{ entries, lastCallId, errors }`。
+2. `pendingResults` 透出 `errorResults` / `errorBytes`，不静默丢弃。
+3. `finish_task` 查询新增一支：`results === 0 && errorResults > 0` 时如实说
+   「本项没有可折的结果，但留着 N 条失败的工具结果（约 X）」+「失败结果是证据，插件不会折叠它」，不再甩锅给 minBytes。
+4. 两个提醒通道随之变正确（它们本来就走 `nudgeWorthIt`）：错误结果窗口现在既不催也不计入。
+
+**验证**：126 条全绿（改前基线 124）。新增 2 条：
+- `rewrite.test.js` 45（单元）：失败结果不进 entries、`lastCallId` 仍锚在它、`errorResults`/`errorBytes` 正确；
+  并并列对照「错误结果-only 窗口」`results/bytes/images` 全 0。
+- `fake-host.test.js` 66（集成，走**真实** `llm/stream` 与 `finish_task` 执行路径）：
+  只用失败结果的窗口 → runtime-context 为空、尾部无提示、回执点明「失败」且**不含**「低于清理门槛」；
+  混合窗口 → 尾部提示是「1 条/」而不是「2 条/」。
+
+**教训**：一个“不可操作”的结果集合不该以“可操作”的名义计数。凡是拿 pending 数去驱动动作（催、估省量、
+判断收尾）的地方，都得先问一句“这些条目真的能被处理吗”。
+

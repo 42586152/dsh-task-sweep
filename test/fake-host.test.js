@@ -1526,3 +1526,88 @@ test('0.2.1 folds earlier thinking with no mark at all and persists the frontier
   assert.equal(JSON.stringify(second.messages[3]), JSON.stringify(captured.messages[3]), 'byte-identical across requests')
   assert.equal(second.messages[6].content[0].text, longer[6].content[0].text, 'the keep window is whole again')
 })
+
+// 0.2.4: the reasoning anchor can be stranded by compaction (frontier > edge, range empty
+// forever, channel dead). rewrite.js repairs it -- but before this the repair left no trace in
+// either log, so the failure in RESULTS L41 was only visible by its absence.
+test('0.2.4 logs reasoningReset when compaction strands the reasoning frontier', async () => {
+  const dir = newDir()
+  writeFileSync(join(dir, 'reasoning-s-reset.json'), JSON.stringify({ v: 1, sessionId: 's-reset', frontier: 71 }), 'utf8')
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentReasoning: 2, reasoningMinBytes: 100 })
+  const list = thinkingSession(5)
+
+  let captured = null
+  host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-reset', messages: list },
+    () => 'NEXT',
+  )
+  assert.ok(captured, 'the request went out')
+
+  // The stranded anchor is repaired and persisted again ...
+  const state = JSON.parse(readFileSync(join(dir, 'reasoning-s-reset.json'), 'utf8'))
+  assert.equal(state.frontier, 0, 'the stranded frontier restarted at 0')
+
+  // ... and the log says so, which is the whole point: a reset must be greppable.
+  const lines = readJsonl(logFileFor(dir, 'log-s-reset'))
+  const sent = lines.filter((line) => line.kind === 'dispatch')
+  assert.equal(sent.length, 1, 'one dispatch record')
+  assert.equal(sent[0].reasoningReset, 1, 'the reset is in the dispatch record')
+  const swept = lines.filter((line) => line.kind === 'sweep' || line.kind === 'observe')
+  if (swept.length > 0) assert.equal(swept[0].reasoningReset, 1, 'and in the sweep record when one is written')
+
+  // A later request that needs no reset says so explicitly instead of omitting the field.
+  const later = thinkingSession(6)
+  host.streamListener().call(
+    { adapterStream: () => 'STREAM' },
+    { sessionId: 's-reset', messages: later },
+    () => 'NEXT',
+  )
+  const after = readJsonl(logFileFor(dir, 'log-s-reset')).filter((line) => line.kind === 'dispatch')
+  const last = after[after.length - 1]
+  assert.equal(last.reasoningReset, 0, 'no reset, and the field is still written')
+  // The repair restarted the anchor at 0, so this request folds the whole backlog rather
+  // than a single turn -- that is the channel being alive again, not a regression.
+  assert.ok(last.reasoning > 1, 'the channel keeps folding its tail: ' + last.reasoning)
+})
+
+
+test('66. a failed result is not pending work, and the query names the real reason (C12)', async () => {
+  const failedResult = (isError) => [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+    { id: 'a-1', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'c1', name: 'run_code', arguments: {} }] },
+    { id: 'r-1', role: 'tool', toolCallId: 'c1', isError,
+      source: { kind: 'tool', callId: 'c1' }, content: [textBlock('boom'), image(180000)] },
+  ]
+
+  // An error-only item: no nudge, because nothing in it can be folded. Before the fix the
+  // query asked for a fold that the fold itself refuses, and blamed it on minBytes
+  // ("1 条结果（约 176 KB），但都低于清理门槛") for a result that is not small at all.
+  const only = mount({ logDir: newDir(), mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const onlyList = failedResult(true)
+  only.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-err', messages: onlyList }, () => 'NEXT')
+  assert.equal(only.contextProvider().text({ agent: { session: { id: 's-err' } } }), '',
+    'no reminder for work that cannot be folded')
+  const query = await only.tools.get('finish_task').execute({},
+    { agent: { id: 's-err', session: { id: 's-err', deriveMessages: () => onlyList } } })
+  assert.match(query, /失败/, 'the real reason is named: ' + query)
+  assert.ok(!/低于清理门槛/.test(query), 'the wrong reason is gone: ' + query)
+
+  // Mixed item: the count and the size describe only what a fold can actually release.
+  const host = mount({ logDir: newDir(), mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, remindMinResults: 1, remindMinBytes: 512 })
+  const list = [
+    ...failedResult(true),
+    { id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'c2', name: 'run_code', arguments: {} }] },
+    { id: 'r-2', role: 'tool', toolCallId: 'c2', isError: false,
+      source: { kind: 'tool', callId: 'c2' }, content: [textBlock('ok'), image(180000)] },
+  ]
+  let captured = null
+  host.streamListener().call({ adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-mix', messages: list }, () => 'NEXT')
+  const tail = captured.messages[captured.messages.length - 1].content
+  const tailText = tail[tail.length - 1].text
+  assert.match(tailText, /^！先 finish_task：1 条\//, 'one foldable result, not two: ' + tailText)
+})
+
