@@ -60,31 +60,41 @@ test('parseJsonl keeps whole objects and drops a half-written last line', () => 
   assert.deepEqual(parseJsonl(undefined), [])
 })
 
-test('a folded item is counted once, not once per request', () => {
-  // The failure this prevents: the same 176 KB screenshot reading as "176 KB saved" in
-  // each of forty later requests, which is how a ledger turns into a sales brochure.
+test('per-item numbers are the additive ones: claim bytes, not the window sample', () => {
+  // The bug this locks down (found by running the ledger on a real session): mark.swept is
+  // the WHOLE-WINDOW planRewrite sample taken at that mark, so summing it re-counts every
+  // earlier item -- a 246 KB session reported 765 KB "saved". Only mark.bytes is additive.
   const report = summarizeSession({
     sessionId: 's-1',
     events: [dispatch(), dispatch({ ts: 1797136616501 }), dispatch({ ts: 1797136716501 })],
-    marks: [mark(), mark({ at: 1797136816501, summary: 'done two', swept: { results: 2, images: 0, bytes: 8000, tokens: 2000 }, bytes: 9000 })],
+    marks: [mark(), mark({ at: 1797136816501, summary: 'done two', resultKeys: ['c2', 'c3'], swept: { results: 2, images: 0, bytes: 999999, tokens: 2 }, bytes: 9000 })],
   })
   assert.equal(report.totals.items, 2)
-  assert.equal(report.totals.savedBytes, 176000 + 8000, 'each item contributes its own swept bytes exactly once')
-  assert.equal(report.totals.savedTokens, 44000 + 2000)
-  assert.equal(report.totals.results, 4 + 2)
+  assert.equal(report.totals.bytes, 180000 + 9000, 'claims are additive and mean something')
+  assert.equal(report.totals.tokens, Math.round(180000 / 3.8) + Math.round(9000 / 3.8))
+  assert.equal(report.totals.results, 3, 'result counts come from resultKeys: 1 + 2')
   assert.equal(report.requests.total, 3, 'requests are counted separately from items')
+  // The window sample is kept per item for the record, but never added up.
+  assert.equal(report.items[1].windowSampleBytes, 999999)
+  assert.equal(report.totals.windowSampleBytes, undefined, 'no total is offered for a number that cannot be summed')
 })
 
-test('totals only count what was really swept, never the claim', () => {
-  // A mark claims 180 KB but the sweep kept the newest image: the ledger must report 0.
+test('the ledger refuses to present a session total as the sum of its samples', () => {
+  // Real shape: claims 259 KB, per-mark window samples 786 KB. Whichever way the record was
+  // written, the printed page must not offer "saved" as a sum of the samples.
   const report = summarizeSession({
     sessionId: 's-1',
     events: [],
-    marks: [mark({ images: 1, bytes: 180000, swept: { results: 0, images: 0, bytes: 0, tokens: 0 } })],
+    marks: [
+      mark({ at: 1, bytes: 101390, swept: { results: 23, images: 0, bytes: 3261, tokens: 815 } }),
+      mark({ at: 2, bytes: 14445, swept: { results: 7, images: 0, bytes: 1519, tokens: 380 } }),
+      mark({ at: 3, bytes: 70667, swept: { results: 22, images: 0, bytes: 156798, tokens: 39200 } }),
+    ],
   })
-  assert.equal(report.totals.bytes, 180000, 'the claim is still reported, under its own heading')
-  assert.equal(report.totals.savedBytes, 0, 'but nothing is credited as saved')
-  assert.equal(report.items[0].savedTokens, 0)
+  assert.equal(report.totals.bytes, 186502)
+  const text = formatReport(report)
+  assert.doesNotMatch(text, /合计：[^\n]*预计省/, 'no "expected saving" total on the item block')
+  assert.match(text, /累计认领 182 KB/, 'the additive number is what gets totalled')
 })
 
 test('marks file wins over log mark events, and a disagreement is flagged', () => {
@@ -112,7 +122,8 @@ test('the ledger falls back to log mark events when there is no marks file', () 
     marks: [],
   })
   assert.equal(report.totals.items, 1)
-  assert.equal(report.totals.savedBytes, 250)
+  assert.equal(report.totals.bytes, 300, 'the log fallback uses the same accounting')
+  assert.equal(report.items[0].windowSampleBytes, 250)
   assert.equal(report.items[0].summary, 'from the log')
 })
 
@@ -166,6 +177,8 @@ test('the printed ledger is readable, deterministic and says what it counted', (
   assert.match(text, /^# 会话账本 · session-abc（apply 模式）/m)
   assert.match(text, /## 折掉的项（2 项，其中 1 项 keep:true 保留）/)
   assert.match(text, /每项只算一次/, 'the accounting rule is stated, not implied')
+  // Two marks, each claiming 180000 bytes (the second one only overrides at/summary/keep).
+  assert.match(text, /累计认领 352 KB/, 'the total is the additive claim, not the window sample')
   assert.match(text, /## 各通道/)
   assert.match(text, /单次最大：391 KB/, 'the biggest single request is named')
   assert.match(text, /## 还剩什么/)
@@ -261,7 +274,7 @@ test('handleReportRequest serves list, session, file and json', () => {
 
   const json = JSON.parse(handleReportRequest({ dir, args: { json: true }, sessionId: 'session-a' }))
   assert.equal(json.totals.items, 1)
-  assert.equal(json.totals.savedBytes, 176000)
+  assert.equal(json.totals.bytes, 180000)
 
   const unknown = handleReportRequest({ dir, args: {}, sessionId: 'no-such-session' })
   assert.match(unknown, /还没有任何一项收尾/, 'an unknown session is an empty page, not an error')
