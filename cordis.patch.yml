@@ -23,5 +23,5 @@
         protectTools: []   # empty: fold by "is this item finished", not by tool type
         logDir: ''
         maxMarksPerSession: 2000
-        remindMinResults: 3
-        remindMinBytes: 4096
+        remindMinResults: 1     # align with lib/rewrite.js DEFAULTS: the 0.1.11 measurement
+        remindMinBytes: 2048    # showed 3/4096 left the reminder silent for whole stretches
