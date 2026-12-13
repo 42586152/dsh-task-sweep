@@ -212,7 +212,8 @@ test('sweep_report reads this session back out of what the plugin already wrote 
   const parsed = JSON.parse(await definition.execute({ json: true }, exec))
   assert.equal(parsed.totals.items, 1)
   assert.ok(parsed.requests.total >= 1, 'the dispatched request was counted')
-  assert.ok(parsed.totals.savedBytes > 0, 'the 180 KB screenshot was really removed')
+  assert.ok(parsed.totals.bytes > 0, 'the 180 KB screenshot was claimed by the item')
+  assert.ok(parsed.requests.last.saveBytes > 0, 'and the dispatched request really got smaller')
   // Plan task 7's acceptance: the ledger and the dispatch records agree.
   const dispatch = readJsonl(logFileFor(dir, 'log-s')).filter((line) => line.kind === 'dispatch').pop()
   assert.ok(dispatch, 'a dispatch line exists')
