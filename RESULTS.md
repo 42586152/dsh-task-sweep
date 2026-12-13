@@ -1290,3 +1290,51 @@ JS 字符串是 UTF-16 码元序列，emoji 等星平面字符占**两个**码�
 
 **教训**：「该催还是要催」与「模型可以判断后面用得上」不矛盾——缺的是一个**会过期**的出口。
 凡是给模型加「别管我」的开关，都必须同时给它一个**到期时间**和一个**硬上限**。
+
+## L46 — 换窗口时要先读三百 KB 日志才知道上一轮干了什么（2026-12-12 加 `sweep_report`）
+
+**现象**：`marks` / `sweep` / `dispatch` 三类事件本来就是完整账本，但要回答「这个会话折了什么、省了多少、还剩什么」
+得 grep 三个文件再自己加。换窗口的第一步因此变成考古。
+
+**修法**：`lib/report.js` 一个纯函数 `summarizeSession()` + `formatReport()`，两个入口共用：
+会话里的工具 `sweep_report`（**故意非驻留**）和 `bin/sweep-report.mjs` CLI。只读，不碰会话、不碰请求。
+
+**三条口径（都是「账本写成广告」的常见死法）**：
+1. **一项只算一次**。同一张 176 KB 截图不能在后续四十个请求里各算一次「省了 176 KB」。
+   逐请求数字来自 `dispatch`，只作**带名字的样本**（最近一次 / 单次最大）呈现——
+   每次 `dispatch` 都在重新计量已经折掉的东西，**求和必然重复**。
+2. **只算真的清掉了**。`mark.bytes` 是「认领原文大小」，`mark.swept.bytes` 才是「真清掉的」。两者都印，但只有后者进合计。
+3. **对不上要喊出来**。marks 记录数与账本项数不符标 ✖；日志 mark 事件与 marks 文件不符标 ⚠ 并注明以谁为准；
+   请求变大（折叠本不该让请求变大）标 ✖；observe 会话明说「所有省量都是估算」。
+
+**验证**：155 条全绿（新增 `report` 17 条）。验收不是只跑测试——**拿 42 个真实历史会话逐项对账**：
+`dispatch` 条数、逐项 `swept.bytes`、最近一次 `bytesBefore/After/saveBytes` 与日志里的原始行**全部一致，0 处不符**。
+
+**踩到的**：`log-plugin-<hash>.jsonl`（插件自身日志）与 `log-<session>-<hash>.jsonl`（会话日志）共用 `log-` 前缀，
+第一版按 `log-session-` 过滤，遇到自定义会话 id 就会漏；改成**排除** `log-plugin-`。
+
+## L47 — observe 会话每请求为一个用不上的功能付 762 token（2026-12-12）
+
+**现象**：`SECTION_TEXT` 9 条操作教条无条件注入，实测 **1939 B ≈ 510 token**；`finish_task` 是 `resident: true`，
+description **957 B ≈ 252 token** 也随每请求发出。而 `mode: observe` 根本不折叠。
+
+**修法**（B 方案，用户选定）：按 `cfg.mode` 分叉——observe 下 section 换成一行、description 换成 observe 版：
+
+| | apply | observe |
+|---|---|---|
+| section | 1939 B ≈ 510 token（**未改一个字**） | **110 B ≈ 29 token** |
+| description | 957 B ≈ 252 token | 275 B ≈ 72 token |
+| 合计 | ≈ 1033 token/请求 | ≈ 274 token/请求 |
+
+**为什么不只是删掉**：工具是 resident 的，模型看得见 `finish_task` 却没有任何说明会更困惑。一行
+`Nothing is collapsed here: finish_task({}) only reports what folding would save.` 比 530 字手册精确。
+
+**为什么四个参数说明两边都保留**：`keep` / `includePrevious` / `snoozeTurns` 的说明各占 100+ 字节，
+砍短了模型会少用这几个出口——省 300 token 换来出口静默，不划算。
+
+**为什么不会抖动**：`cfg` 在挂载时解析一次，是会话内常量。0.1.15 那条「条件注入会抖」针对的是 `prompt.context`
+（随折随变、快照整段重发），**不适用于 `prompt.section`**（本计划 §1④ 已纠正过）。
+
+**验证**：新增 `fake-host` 用例断言 observe section < 300 字符、不含 folding 教条、含 `finish_task` 字样、
+与同模式再挂载逐字节一致、且 apply 文案逐字节不变；并按 3.8 B/token 口径断言 observe ≤ 35 token、apply > 400 token。
+

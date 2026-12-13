@@ -61,6 +61,43 @@ finish_task 待清：6 条结果 / 5 张截图，约 2.9 MB ≈ 27.4k token（�
 - 上限 `snoozeMaxTurns`（默认 10，硬顶 50）：这是为了不让它退化成"永远别催"。
 - **水位不是静默的理由**：够得着 `remindMinBytes` 就该催，水位只决定升级到哪种手段（继续折 / 压缩 / 交接）。
 
+### 交接账本：一个会话一张纸（0.2.6，`sweep_report`）
+
+换窗口时最贵的一步是「先读三百 KB 日志才知道上一轮干了什么」。三份现成的东西（`marks` / `sweep` / `dispatch`）就是完整账本，
+插件现在直接把它排成一页：折了哪些项、各通道省多少、还剩什么待折、自检对齐没有。
+
+- **会话里**：工具 `sweep_report`（**非驻留**——交接时才看，不该每请求都带一份 schema）。
+  `{}` 看本会话；`{ list: true }` 列出所有会话；`{ file: "log-...jsonl" }` 看指定的那个；`{ json: true }` 出机器可读的。
+- **命令行**：`node bin/sweep-report.mjs`（装包后是 `sweep-report`）。`--last` / `--session <id>` / `--file <path>` / `--json` / `--dir <path>`。
+  两处调的是**同一个纯函数**，所以"会话里问"和"从终端看"不会给出两套数字。
+
+**计数口径（重要）**：一项只算一次。同一张 176 KB 截图不会在后续四十个请求里各算一次"省了 176 KB"——
+那是把账本写成广告。逐请求的数字来自 `dispatch`（每请求一行），只作为**带名字的样本**呈现（最近一次 / 单次最大），
+因为每次 `dispatch` 都在重新计量已经折掉的东西，求和会重复。
+
+账本带自检：marks 记录数与账本项数对不上会标 ✖；日志里的 mark 事件与 marks 文件不一致会标 ⚠ 并说明以哪边为准；
+请求变大（折叠本不该让请求变大）直接标 ✖；observe 会话会明说"所有省量都是估算"。
+
+**只读**：它解析插件自己已经写下的文件，不碰会话、不碰请求——看它永远不会改变模型看到的内容。
+
+### observe 模式下不再注入说明书（0.2.6）
+
+`mode: observe` 根本不折叠，可那 9 条操作教条每请求照发。实测这一节 **1939 B ≈ 510 token**，
+加上 `finish_task` 的 description（`resident: true`，随每请求发送，957 B ≈ 252 token），
+observe 会话每请求为一个用不上的功能付 **≈ 762 token**。
+
+现在按模式分叉（`cfg` 在挂载时解析一次，是会话内常量，所以不会抖动）：
+
+| | apply（默认，**一个字没改**） | observe |
+|---|---|---|
+| section | 9 条教条，1939 B ≈ 510 token | 一行状态，**110 B ≈ 29 token** |
+| `finish_task` description | 957 B ≈ 252 token | 275 B ≈ 72 token |
+| 合计 | ≈ 1033 token/请求 | ≈ 274 token/请求 |
+
+observe 的那一行是 **`Nothing is collapsed here: finish_task({}) only reports what folding would save.`**——
+工具是 resident 的，模型看得见 `finish_task` 却找不到说明会更困惑，一行状态比 530 字手册精确。
+四个参数的说明（`summary` / `keep` / `includePrevious` / `snoozeTurns`）**两边都原样保留**：砍短了模型会少用这几个出口。
+
 ### 调用形态（0.1.6 起不再是坑）
 
 必须传对象：`finish_task({ summary: "一句话摘要" })`。
@@ -138,6 +175,9 @@ grep -h '"kind":"error"\|"kind":"skip"' log-*.jsonl
 ```
 
 每行里的 `images` / `saveTokens` 就是答案。
+
+懒得 grep 就看交接账本（0.2.6）：`node bin/sweep-report.mjs --last` 给最近一个会话排版好的那一页，
+`--list` 列出所有会话，会话里则调 `sweep_report`。
 
 ---
 
@@ -364,6 +404,12 @@ emoji 这类星平面字符占两个码元，切在中间就留下一个孤立�
 会让 `bytes`/`imageTokens` 变成 `NaN` —— 现在两条通道共用同一个 entry 形状。
 136 条测试全绿（rewrite 48 + fake-host 60 + referenced 5 + text 10 + reasoning 13；新增 16a–16d 与 67–72）。
 默认值不是拍的：先实测了"折掉报错后能否一次 `read` 找回"（可以，见上），再定 `onFinish`。
+
+0.2.6（本地，未发版）：① 新增 `sweep_report` 交接账本（工具 + `bin/sweep-report.mjs` CLI，共用 `lib/report.js` 的纯函数），
+一项只算一次、自检对齐、只读；② `mode: observe` 下 section 由 9 条教条换成一行状态、`finish_task` 的 description 换成 observe 版
+（apply 一个字没改）；③ `VERSION` 与 `package.json` 从 0.2.3 对齐到 0.2.6——0.2.4/0.2.5 只改了提交信息，常量一直落在后面。
+155 条测试全绿（rewrite 48 + fake-host 62 + referenced 5 + text 10 + reasoning 13 + report 17）。
+账本的验收是拿 **42 个真实历史会话**逐项对账：`dispatch` 条数、逐项 `swept.bytes`、最近一次的 `bytesBefore/After/saveBytes` 全部一致，0 处不符。
 
 **已知限制**：认回执靠"这次折叠返回的那行原文/它的 JSON 转义形出现在结果里"。如果模型把它改写、截断，
 或者宿主换了一种包装（不相邻、被截断成前缀），就认不出，退回 0.1.15 的行为（多一条自我催），不会误删真实结果。

@@ -119,7 +119,13 @@ test('mounts, registers finish_task and writes a mounted line', () => {
   assert.equal(definition.parameters.properties.summary.type, 'string')
   assert.equal(definition.parameters.properties.keep.type, 'boolean')
   assert.equal(definition.parameters.additionalProperties, false)
-  assert.match(definition.description, /no summary/, 'the query form is documented for the model')
+  // 0.2.6: this mount is observe, so the description must describe observe (the apply text,
+  // which documents the query form, is asserted in its own test below).
+  assert.match(definition.description, /OBSERVE/, 'observe says so in the tool description')
+  assert.doesNotMatch(definition.description, /replaced by one summary line/,
+    'observe must not promise a collapse that never happens')
+  const applyDefinition = mount({ logDir: newDir(), mode: 'apply' }).tools.get('finish_task')
+  assert.match(applyDefinition.description, /no summary/, 'the query form is documented for the model')
 
   const lines = readJsonl(logFileFor(dir, 'log-plugin'))
   const mounted = lines.find((line) => line.kind === 'mounted')
@@ -173,6 +179,48 @@ test('observe mode leaves the request alone: next() runs, no adapter dispatch', 
   assert.ok(observed, 'observe statistics were logged')
   assert.equal(observed.images, 1)
   assert.ok(observed.saveBytes > 179000, 'the 180 KB screenshot payload is what gets saved')
+})
+
+test('sweep_report reads this session back out of what the plugin already wrote (0.2.6, plan task 7)', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const definition = host.tools.get('sweep_report')
+  assert.ok(definition, 'sweep_report is registered')
+  // Not resident on purpose: it is read at handoff, so a per-request schema would be a
+  // standing cost for a tool nobody calls mid-turn.
+  assert.notEqual(definition.resident, true, 'sweep_report is not resident')
+  const exec = { agent: { id: 's-1', session: { id: 's-1' } } }
+
+  const empty = await definition.execute({ list: true }, exec)
+  assert.match(empty, /没有找到任何会话日志/, 'an empty store is a page, not a crash')
+
+  const list = messages()
+  await host.tools.get('finish_task').execute({ summary: '把记事本窗口拖到左边' }, {
+    agent: { id: 's-1', session: { id: 's-1', deriveMessages: () => list } },
+  })
+  const runtime = { adapterStream: () => 'STREAM' }
+  assert.equal(host.streamListener().call(runtime, { sessionId: 's-1', messages: list }, () => 'NEXT'), 'STREAM')
+
+  // The tool reads the audit log + marks file the plugin just wrote -- nothing else.
+  const text = await definition.execute({}, exec)
+  assert.match(text, /# 会话账本 · s-1（apply 模式）/)
+  assert.match(text, /折掉的项（1 项）/)
+  assert.match(text, /把记事本窗口拖到左边/)
+  assert.match(text, /各通道/)
+  assert.match(text, /✔ 账本 1 项 = 存储里的 mark 记录 1 条/)
+
+  const parsed = JSON.parse(await definition.execute({ json: true }, exec))
+  assert.equal(parsed.totals.items, 1)
+  assert.ok(parsed.requests.total >= 1, 'the dispatched request was counted')
+  assert.ok(parsed.totals.savedBytes > 0, 'the 180 KB screenshot was really removed')
+  // Plan task 7's acceptance: the ledger and the dispatch records agree.
+  const dispatch = readJsonl(logFileFor(dir, 'log-s')).filter((line) => line.kind === 'dispatch').pop()
+  assert.ok(dispatch, 'a dispatch line exists')
+  assert.equal(parsed.requests.last.saveBytes, dispatch.saveBytes)
+  assert.equal(parsed.requests.last.bytesBefore, dispatch.bytesBefore)
+
+  const listed = await definition.execute({ list: true }, exec)
+  assert.match(listed, /1 项/, 'the session list shows the folded item count')
 })
 
 test('apply mode dispatches the rewritten request through adapterStream', async () => {
@@ -555,12 +603,49 @@ test('the prompt section is static and spells out the per-item rule (P5)', () =>
   assert.match(section.text, /finish_task/)
   assert.match(section.text, /Desktop and GUI work/, 'desktop/screenshot work is called out')
   assert.match(section.text, /no summary/, 'the query form is documented')
+  assert.equal(mount({ logDir: newDir(), mode: 'apply' }).section().text, section.text,
+    'apply wording is untouched by the observe branch (0.2.6)')
 
   const context = host.contextProvider()
   assert.equal(context.name, 'dsh-task-sweep:pending')
   assert.equal(context.text(undefined), '', 'a missing assembly must not throw')
   assert.equal(context.text({ agent: null }), '')
   assert.equal(context.text({ agent: { session: { id: 'unknown-session' } } }), '')
+})
+
+test('observe mode ships one line instead of the nine rules (0.2.6, plan task 8)', () => {
+  const observe = mount({ logDir: newDir(), mode: 'observe' })
+  const apply = mount({ logDir: newDir(), mode: 'apply' })
+  const observeText = observe.section().text
+  const applyText = apply.section().text
+
+  // The whole point: one line of state, not a manual for a machine that is switched off.
+  assert.ok(observeText.length < 300, 'observe section is a line, got ' + observeText.length + ' chars')
+  assert.match(observeText, /observe/i)
+  assert.match(observeText, /finish_task/, 'the tool is resident, so name it')
+  // What it must NOT contain: the folding rules, which observe never applies.
+  assert.doesNotMatch(observeText, /ONE ITEM = ONE VERIFIED STEP/)
+  assert.doesNotMatch(observeText, /Desktop and GUI work/)
+  assert.doesNotMatch(observeText, /Folded originals are written to disk/)
+  // And apply is byte-for-byte what it was.
+  assert.ok(applyText.length > 1500, 'apply still carries the full manual')
+  assert.match(applyText, /ONE ITEM = ONE VERIFIED STEP/)
+
+  // Same section name and order: switching modes must not re-register under a new slot.
+  assert.equal(observe.section().name, apply.section().name)
+  assert.equal(observe.section().order, apply.section().order)
+  // Static: two mounts of the same mode agree (a section that changed per request would
+  // re-send the whole system prompt).
+  assert.equal(observe.section().text, mount({ logDir: newDir(), mode: 'observe' }).section().text)
+
+  // Token budget, measured: the plan's acceptance is ~500 -> ~30 tokens. 4 B/token is the
+  // calibrated figure for this rig (plan task 1).
+  // 4 B/token is the calibrated figure for this rig (plan task 1), so the plan's
+  // "~500 -> ~30 tokens" is checkable here instead of by eyeball.
+  const tokens = (value) => Math.round(Buffer.byteLength(value) / 3.8)
+  assert.ok(tokens(applyText) > 400, 'apply is the full manual')
+  assert.ok(tokens(observeText) <= 35, 'observe section is ~30 tokens, got ' + tokens(observeText))
+  assert.ok(tokens(applyText) - tokens(observeText) > 400, 'observe saves ~460 tokens per request')
 })
 
 test('a mark records what it claims and what the sweep really removes', async () => {
