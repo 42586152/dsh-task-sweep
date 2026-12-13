@@ -132,6 +132,20 @@ observe 的那一行是 **`Nothing is collapsed here: finish_task({}) only repor
 
 ## 怎么开、怎么关
 
+### 三个折叠通道（插件页开关）
+
+0.3.0 起，三个折叠通道各有独立开关，在 **插件 → 已安装插件 → dsh-task-sweep → 配置** 里翻，改完立即生效，不用重启：
+
+| 开关 | 配置键 | 默认 | 关掉之后 |
+|---|---|---|---|
+| 折思考 | `foldReasoning` | 开 | 已完成项的思考过程不再折叠，也不再催这一项 |
+| 折工具输出 | `foldToolOutput` | 开 | 工具结果（截图最占体积）不再折叠，也不再催这一项 |
+| 折工具输入 | `foldToolArgs` | 开 | `run_code` 的程序正文不再换成 `[_swept]` |
+
+三个开关互不影响：关掉一个，另外两个照常工作。其余配置项（保留条数、字节门槛、提醒门槛等）不进开关页，仍然写在 `cordis.patch.yml` 里。
+
+### 其余配置
+
 配置在 profile 的 `cordis.patch.yml` 里这一行：
 
 ```yaml

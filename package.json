@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-sweep",
-  "version": "0.2.7",
+  "version": "0.3.0",
   "private": true,
   "description": "Task-level context sweep for DeepSeek Harness: when one item of a multi-step task is done, replace that item's tool results (screenshots especially) in the OUTGOING request with one line of text. The session log is never modified. Default mode is observe.",
   "keywords": [
@@ -13,6 +13,11 @@
   ],
   "type": "module",
   "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
   "files": [
     "lib",
     "bin",
@@ -26,10 +31,13 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
     }
   },
   "scripts": {
-    "test": "node test/rewrite.test.js && node test/fake-host.test.js && node test/referenced.test.js && node test/text.test.js && node test/reasoning.test.js && node test/report.test.js",
+    "test": "node test/rewrite.test.js && node test/fake-host.test.js && node test/referenced.test.js && node test/text.test.js && node test/reasoning.test.js && node test/report.test.js && node test/channels.test.js && node test/config.test.js",
     "report": "node bin/sweep-report.mjs"
   },
   "license": "MIT"

@@ -14,6 +14,15 @@
     - id: dsh-task-sweep
       name: dsh-task-sweep
       config:
+        # 0.3.0: the three fold channels have independent switches on this plugin's
+        # settings page (插件组件页 → dsh-task-sweep). All three default to true, so
+        # behaviour is unchanged; turning one off stops ONLY that channel (its
+        # rewrite and its share of the reminder). The reasoning and tool-argument
+        # channels reuse their existing keys; foldToolOutput is the original
+        # tool-result channel.
+        foldReasoning: true
+        foldToolOutput: true
+        foldToolArgs: true
         mode: observe
         keepRecentImages: 2
         keepRecentResults: 2
