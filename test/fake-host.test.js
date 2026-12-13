@@ -1611,3 +1611,165 @@ test('66. a failed result is not pending work, and the query names the real reas
   assert.match(tailText, /^！先 finish_task：1 条\//, 'one foldable result, not two: ' + tailText)
 })
 
+
+// --- 0.2.5: foldErrors (task 4) -----------------------------------------------------------
+const eventsIn = (dir) => readdirSync(dir)
+  .filter((name) => name.endsWith('.jsonl'))
+  .flatMap((name) => readJsonl(join(dir, name)))
+const hintsIn = (dir) => eventsIn(dir).filter((line) => line.kind === 'hint')
+
+const spillFilesIn = (dir) => {
+  try {
+    return readdirSync(join(dir, 'spill')).flatMap((session) => {
+      try {
+        return readdirSync(join(dir, 'spill', session)).map((file) => join(dir, 'spill', session, file))
+      } catch { return [] }
+    })
+  } catch { return [] }
+}
+
+// user / ok result / failed result in one window: the failure is the pit the item absorbed.
+const windowWithFailure = (okText, errText) => [
+  { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+  { id: 'a-1', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c1', name: 'run_code', arguments: {} }] },
+  { id: 'r-1', role: 'tool', toolCallId: 'c1', isError: false, source: { kind: 'tool', callId: 'c1' }, content: [textBlock(okText)] },
+  { id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c2', name: 'run_code', arguments: {} }] },
+  { id: 'r-2', role: 'tool', toolCallId: 'c2', isError: true, source: { kind: 'tool', callId: 'c2' }, content: [textBlock(errText)] },
+]
+
+const finish = (host, sid, list, args = {}) => host.tools.get('finish_task').execute(args, {
+  agent: { id: sid, session: { id: sid, deriveMessages: () => list } },
+})
+
+test('67. foldErrors=never keeps the failed result (the pre-0.2.5 behaviour)', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, foldErrors: 'never' })
+  const list = windowWithFailure('o'.repeat(5000), 'Error: boom ' + 'e'.repeat(5000))
+  const reply = await finish(host, 's-fe-never', list, { summary: 'item with one failure' })
+  // Only the successful result is pending, so the receipt talks about one result.
+  assert.match(reply, /1 条结果/, 'the failed result is not counted as foldable')
+
+  let captured = null
+  host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-fe-never', messages: list },
+    () => 'NEXT',
+  )
+  const left = captured.messages.filter((message) => message.role === 'tool')
+  // A fold replaces the CONTENT of a result; the message itself stays (the call id must
+  // survive). So "still there verbatim" is the assertion, not a message count.
+  const kept = left.find((message) => message.isError === true)
+  assert.ok(kept, 'the failed message is still a failed message')
+  assert.match(kept.content[0].text, /Error: boom/, 'the failure text is untouched')
+  assert.match(left[0].content[0].text, /已完成/, 'the successful result did fold')
+})
+
+test('68. foldErrors=onFinish folds the failure with its item, and spill keeps the text (task 4)', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = windowWithFailure('o'.repeat(5000), 'Error: boom ' + 'e'.repeat(5000))
+  const reply = await finish(host, 's-fe-finish', list, { summary: 'item with one failure' })
+  assert.doesNotMatch(reply, /失败结果是证据/)
+  assert.match(reply, /原文/)
+
+  let captured = null
+  host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-fe-finish', messages: list },
+    () => 'NEXT',
+  )
+  const tools = captured.messages.filter((message) => message.role === 'tool')
+  assert.equal(tools.length, 2, 'both results were replaced by the receipt')
+  for (const message of tools) assert.match(message.content[0].text, /已完成/)
+
+  // The read-back path the plan demanded: one read of one spill file finds the error text.
+  const files = spillFilesIn(dir)
+  assert.equal(files.length, 1, 'exactly one spill file')
+  assert.match(readFileSync(files[0], 'utf8'), /Error: boom/, 'the original failure is recoverable verbatim')
+})
+
+test('69. foldErrors=always counts and folds failures like any other result', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, foldErrors: 'always' })
+  // An error-only window: 'never'/'onFinish' would report nothing foldable.
+  const list = [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+    { id: 'a-1', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c1', name: 'run_code', arguments: {} }] },
+    { id: 'r-1', role: 'tool', toolCallId: 'c1', isError: true, source: { kind: 'tool', callId: 'c1' }, content: [textBlock('Error: ' + 'e'.repeat(4000))] },
+  ]
+  // 'always' counts them as ordinary results, so the plain "N 条结果可以清掉" branch applies
+  // -- the "only failed results" branch is exactly what this mode removes.
+  const asked = await finish(host, 's-fe-always', list)
+  assert.match(asked, /1 条结果/)
+  assert.doesNotMatch(asked, /失败的工具结果/)
+
+  const reply = await finish(host, 's-fe-always', list, { summary: 'item with one failure' })
+  assert.match(reply, /1 条结果/, 'the failed result is foldable in this mode')
+  let captured = null
+  host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-fe-always', messages: list },
+    () => 'NEXT',
+  )
+  assert.equal(captured.messages.filter((message) => message.role === 'tool').length, 1)
+  assert.match(captured.messages.filter((message) => message.role === 'tool')[0].content[0].text, /已完成/)
+})
+
+// --- 0.2.5: snoozeTurns (task 5) ----------------------------------------------------------
+test('70. snoozeTurns silences the reminder for N turns, then it comes back on its own (task 5)', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = messages()
+  const stream = (sid) => host.streamListener().call(
+    { adapterStream: () => 'STREAM' }, { sessionId: sid, messages: list }, () => 'NEXT',
+  )
+
+  stream('s-snooze')
+  assert.equal(hintsIn(dir).length, 1, 'the pile is worth a nudge to begin with')
+
+  const reply = await finish(host, 's-snooze', list, { snoozeTurns: 3 })
+  assert.match(reply, /已静默 3 轮/)
+
+  // The context channel agrees, and peeking does not spend a turn.
+  assert.equal(host.contextProvider().text({ agent: { session: { id: 's-snooze' } } }), '',
+    'the context channel agrees with the tail channel')
+  assert.equal(host.contextProvider().text({ agent: { session: { id: 's-snooze' } } }), '',
+    'a peek never eats the quota')
+
+  // Three quiet requests: no hint is logged.
+  for (let turn = 0; turn < 3; turn += 1) stream('s-snooze')
+  assert.equal(hintsIn(dir).length, 1, 'no nudge during the quiet turns')
+
+  // The fourth request is past the snooze: the nudge returns, nothing had to clear it.
+  stream('s-snooze')
+  assert.equal(hintsIn(dir).length, 2, 'the reminder comes back when the turns run out')
+})
+
+test('71. snoozeTurns is capped, so it can never become "never nag again"', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, snoozeMaxTurns: 2 })
+  const list = messages()
+  const reply = await finish(host, 's-cap', list, { snoozeTurns: 99 })
+  assert.match(reply, /已静默 2 轮/)
+  assert.match(reply, /上限 2 轮/)
+})
+
+test('72. a snoozed turn is spent by a request that could have nudged, not by a quiet one', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = messages()
+  const stream = (sid, messagesForCall) => host.streamListener().call(
+    { adapterStream: () => 'STREAM' }, { sessionId: sid, messages: messagesForCall }, () => 'NEXT',
+  )
+  await finish(host, 's-spend', list, { snoozeTurns: 2 })
+
+  // Nothing pending: this request would not have nudged anyway, so it must not eat a turn.
+  const small = [{ id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('hi')] }]
+  stream('s-spend', small)
+
+  stream('s-spend', list)   // spends turn 1 of 2
+  stream('s-spend', list)   // spends turn 2 of 2
+  assert.equal(hintsIn(dir).length, 0, 'still quiet while the turns last')
+  stream('s-spend', list)   // nothing left to spend: the nudge returns
+  assert.equal(hintsIn(dir).length, 1)
+})

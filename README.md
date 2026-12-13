@@ -33,6 +33,34 @@ finish_task 待清：6 条结果 / 5 张截图，约 2.9 MB ≈ 27.4k token（�
 
 口径与真正的清扫**完全一致**（同一个 `planRewrite`，用 observe 模式跑），所以 `keepRecentImages` / `isError` / 已经折过的结果都算进去了。
 
+### 报错也能跟着折了（0.2.5，`foldErrors`）
+
+旧设计是**永不折失败结果**（"a failed tool result is evidence"），结果是：坑已经趟过去了，那条报错还每轮占着上下文，
+而且因为不可折，它既不进「待折」也不该被催 —— 模型只能无视提醒，没有出口。现在三档：
+
+| `foldErrors` | 行为 |
+|---|---|
+| `never` | 旧行为：失败结果永不折，也不计入待折 |
+| `onFinish`（默认） | **收尾这一项时**，属于它的失败结果跟着一起折 —— 你调 `finish_task` 说这做完了，就是"这个坑已经吸收进摘要" |
+| `always` | 当普通结果：计入待折、会被催、随标记折 |
+
+关键在 `onFinish` 的时机：**没被任何项拥有的失败结果仍然不折**（还没收尾，证据可能还要用）。
+折算与计数共用一个 `isFoldable(message, foldErrors, { owned })` 谓词，所以"催的东西"和"能折的东西"不会再像 0.2.4 之前那样对不上。
+
+折掉的报错**原件进 spill**（`spill: true` 默认开），回执里给绝对路径。
+实测：单文件就是美化过的 JSON，一条结果一行、不截断，一次 `read` 就能取回 5.6 KB 的报错原文；`grep` 也能直接定位。
+所以"折了报错就找不回来"不成立 —— 但**路径要记着**，回执里那句「原文：…」就是为此存在。
+
+### 提醒可以在几轮内静默（0.2.5，`snoozeTurns`）
+
+`finish_task({ snoozeTurns: 3 })`：接下来 3 次请求不再催，**到点自动恢复**，不用再调一次把它关掉。
+这是 `keep:true`（永久保护）之外那个"会过期"的正当抑制出口 —— 你认为后面几轮还用得上这批结果，就说清楚静默几轮。
+
+- 状态和 `marks` 同目录（`snooze-<session>.json`），重启不丢；归零即删文件。
+- **只有本来会催的请求才消耗一轮**：一轮什么都没有的请求不会白吃额度（`nudgeWorthIt` 先判断"值不值得催"，再看是否静默）。
+- 上限 `snoozeMaxTurns`（默认 10，硬顶 50）：这是为了不让它退化成"永远别催"。
+- **水位不是静默的理由**：够得着 `remindMinBytes` 就该催，水位只决定升级到哪种手段（继续折 / 压缩 / 交接）。
+
 ### 调用形态（0.1.6 起不再是坑）
 
 必须传对象：`finish_task({ summary: "一句话摘要" })`。
@@ -77,6 +105,8 @@ finish_task 待清：6 条结果 / 5 张截图，约 2.9 MB ≈ 27.4k token（�
     remindMinBytes: 2048  # 「待收尾」提醒门槛：本项字节数（0.1.11 起默认 2048）
     crossUserMessages: true # 0.1.12：mark 之后的结果即使被你插话打断，也仍可折（默认开；关掉＝只在最后一条用户消息之后折）
     protectTools: []     # 默认空：按"这件做完了没有"决定，不按工具类型（见限制 3）
+    foldErrors: onFinish # 0.2.5：失败的工具结果折不折 —— never / onFinish（默认）/ always，见下
+    snoozeMaxTurns: 10   # 0.2.5：finish_task({ snoozeTurns }) 的上限，防止被当成「永远别催」
     logDir: ''           # 空 = <DSH_HOME>/storages/task-sweep
 ```
 
@@ -326,6 +356,14 @@ emoji 这类星平面字符占两个码元，切在中间就留下一个孤立�
 现在 `dispatch` / `sweep` / `skip` 三种记录都带 `reasoningReset`，去重指纹也带上它（否则“只有复位”的那次会被判重复而不写），
 那两个分支改成 `reasoning > 0 || reasoningReset > 0` 就派发。
 
+
+0.2.5（本地，未发版）：① 新增 `foldErrors`（never / onFinish / **默认 onFinish** / always），
+让失败的工具结果能跟着所属项一起折，折算与计数共用 `isFoldable` 谓词（同一个 bug 不再分两处修）；
+② 新增 `finish_task({ snoozeTurns })`：提醒可以在 N 轮内静默、到点自愈，上限 `snoozeMaxTurns`；
+③ 附带修一处会传播的脏数据：`foldErrors: 'always'` 下 `scanResults` 把**只有半条字段**的错误条目塞进 `entries`，
+会让 `bytes`/`imageTokens` 变成 `NaN` —— 现在两条通道共用同一个 entry 形状。
+136 条测试全绿（rewrite 48 + fake-host 60 + referenced 5 + text 10 + reasoning 13；新增 16a–16d 与 67–72）。
+默认值不是拍的：先实测了"折掉报错后能否一次 `read` 找回"（可以，见上），再定 `onFinish`。
 
 **已知限制**：认回执靠"这次折叠返回的那行原文/它的 JSON 转义形出现在结果里"。如果模型把它改写、截断，
 或者宿主换了一种包装（不相邻、被截断成前缀），就认不出，退回 0.1.15 的行为（多一条自我催），不会误删真实结果。

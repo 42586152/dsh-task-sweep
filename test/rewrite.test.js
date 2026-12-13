@@ -285,13 +285,48 @@ test('15. every mark is applied, each with its own summary (S1 regression)', () 
   assert.match(plan.messages[4].content[0].text, /item two/)
 })
 
-test('16. a failed tool result is never collapsed (errorSkipped)', () => {
+test('16a. foldErrors=never keeps the old rule: a failed tool result is never collapsed', () => {
   const failed = { ...resultMessage('c1', [image(90000)]), isError: true }
   const messages = [userMessage(), callMessage('c1', 'run_code'), failed]
-  const plan = planRewrite(messages, markFor(messages, 'item'), sweepConfig())
+  const plan = planRewrite(messages, markFor(messages, 'item'), sweepConfig({ foldErrors: 'never' }))
   assert.equal(plan.stats.cleaned, 0)
   assert.equal(plan.stats.errorSkipped, 1)
   assert.equal(plan.messages[2], failed)
+})
+
+test('16b. foldErrors=onFinish folds a failed result once its item owns it', () => {
+  const failed = { ...resultMessage('c1', [image(90000)]), isError: true }
+  const messages = [userMessage(), callMessage('c1', 'run_code'), failed]
+  const plan = planRewrite(messages, markFor(messages, 'item'), sweepConfig({ foldErrors: 'onFinish' }))
+  assert.equal(plan.stats.cleaned, 1)
+  assert.equal(plan.stats.errorSkipped, 0)
+  // A swept result carries the receipt, not the bare summary: keep the shape, check the text.
+  assert.equal(plan.messages[2].content.length, 1)
+  assert.match(plan.messages[2].content[0].text, /^\[已完成\] item/)
+})
+
+test('16c. foldErrors=onFinish still refuses a failed result that no item owns', () => {
+  const failed = { ...resultMessage('c1', [image(90000)]), isError: true }
+  const messages = [userMessage(), callMessage('c1', 'run_code'), failed]
+  // No mark: nothing owns the result yet, so finishing has not happened.
+  const plan = planRewrite(messages, [], sweepConfig({ foldErrors: 'onFinish' }))
+  assert.equal(plan.stats.cleaned, 0)
+  // Nothing matches a key, so the planner stops at the owner lookup: the error never even
+  // reaches its isError check and is not counted as skipped.
+  assert.equal(plan.stats.errorSkipped, 0)
+  assert.equal(plan.messages[2], failed)
+})
+
+test('16d. foldErrors=always treats a failed result like any other result', () => {
+  const failed = { ...resultMessage('c1', [image(90000)]), isError: true }
+  const messages = [userMessage(), callMessage('c1', 'run_code'), failed]
+  const plan = planRewrite(messages, markFor(messages, 'item'), sweepConfig({ foldErrors: 'always' }))
+  assert.equal(plan.stats.cleaned, 1)
+  assert.equal(plan.stats.errorSkipped, 0)
+  // counted as pending too, unlike 'neve'/'onFinish' before the item exists
+  const pending = pendingResults(messages, { foldErrors: 'always' })
+  assert.equal(pending.results, 1)
+  assert.equal(pending.errorResults, 1)
 })
 
 test('17. an unknown tool name only matters when per-tool protection is opted in', () => {
