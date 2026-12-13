@@ -1859,3 +1859,111 @@ test('72. a snoozed turn is spent by a request that could have nudged, not by a 
   stream('s-spend', list)   // nothing left to spend: the nudge returns
   assert.equal(hintsIn(dir).length, 1)
 })
+
+
+/* 0.2.7 (plan task 9): historical run_code bodies, through the real llm/stream + finish_task path. */
+
+const argsMessages = () => [
+  { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+  {
+    id: 'a-1',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c1', name: 'run_code', arguments: JSON.stringify({ description: '跑一遍测试', code: 'x'.repeat(3000) }) }],
+  },
+  {
+    id: 'r-1',
+    role: 'tool',
+    toolCallId: 'c1',
+    isError: false,
+    source: { kind: 'tool', callId: 'c1' },
+    content: [textBlock('n'.repeat(3000))],
+  },
+]
+
+test('0.2.7 h: the fold blanks the finished item\'s program body and keeps the call pairing', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const live = argsMessages()
+  const receipt = await host.tools.get('finish_task').execute(
+    { summary: '把测试跑完' },
+    { agent: { id: 's-args', session: { id: 's-args', deriveMessages: () => live } } },
+  )
+  assert.match(receipt, /1 次调用的程序正文/, 'the receipt names the program bodies too: ' + receipt)
+
+  let captured = null
+  const returned = host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-args', messages: live },
+    () => 'NEXT',
+  )
+  assert.equal(returned, 'STREAM')
+  assert.equal(captured.messages.length, live.length, 'the message count never changes')
+
+  const call = captured.messages[1].content[0]
+  assert.equal(call.type, 'tool-call')
+  assert.equal(call.id, 'c1', 'the tool_result pairing is the call id')
+  assert.equal(call.name, 'run_code', 'the tool name is replayed')
+  assert.equal(typeof call.arguments, 'string', 'arguments is still a JSON string on the wire')
+  assert.match(JSON.parse(call.arguments)._swept, /\[参数已折叠\] run_code · 3\.0 KB · 跑一遍测试/)
+
+  const result = captured.messages[2]
+  assert.equal(result.toolCallId, 'c1', 'the result still points at its call')
+  assert.match(result.content[0].text, /\[已完成\] 把测试跑完/)
+  assert.equal(live[1].content[0].arguments.length > 100, true, 'the input array was not mutated')
+
+  const lines = readJsonl(logFileFor(dir, 'log-s'))
+  const dispatch = lines.filter((line) => line.kind === 'dispatch').pop()
+  assert.ok(dispatch, 'a dispatch line exists')
+  assert.equal(dispatch.args, 1, 'the program-body channel is reported on its own')
+  assert.ok(dispatch.argsBytes > 2000, 'and its bytes: ' + dispatch.argsBytes)
+  assert.ok(dispatch.saveBytes > 4000, 'results AND body were both released')
+
+  // The originals are on disk: the same receipt locator holds them.
+  const path = receipt.match(/；原文：(.+?)）$/)[1]
+  const spilled = JSON.parse(readFileSync(path, 'utf8'))
+  assert.ok(Array.isArray(spilled.calls) && spilled.calls.length === 1, 'the program body was spilled')
+  assert.equal(spilled.calls[0].callId, 'c1')
+  assert.match(spilled.calls[0].arguments, /跑一遍测试/)
+})
+
+test('0.2.7 i: observe mode reports the program body but changes no request', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
+  const live = argsMessages()
+  await host.tools.get('finish_task').execute(
+    { summary: '只统计' },
+    { agent: { id: 's-obs-args', session: { id: 's-obs-args', deriveMessages: () => live } } },
+  )
+  let adapterCalls = 0
+  const returned = host.streamListener().call(
+    { adapterStream: () => { adapterCalls += 1; return 'STREAM' } },
+    { sessionId: 's-obs-args', messages: live },
+    () => 'NEXT',
+  )
+  assert.equal(returned, 'NEXT', 'observe passes the request through untouched')
+  assert.equal(adapterCalls, 0)
+  const observed = readJsonl(logFileFor(dir, 'log-s')).find((line) => line.kind === 'observe')
+  assert.ok(observed, 'observe statistics were logged')
+  assert.equal(observed.args, 1, 'the channel is measured, not applied')
+})
+
+test('0.2.7 j: foldToolArgs:false keeps every body, and the request is not rewritten for it alone', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, foldToolArgs: false })
+  const live = argsMessages()
+  await host.tools.get('finish_task').execute(
+    { summary: '不折参数' },
+    { agent: { id: 's-off', session: { id: 's-off', deriveMessages: () => live } } },
+  )
+  let captured = null
+  host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: 's-off', messages: live },
+    () => 'NEXT',
+  )
+  const call = captured.messages[1].content[0]
+  assert.match(String(call.arguments), /x{100}/, 'the body is still there')
+  const dispatch = readJsonl(logFileFor(dir, 'log-s')).filter((line) => line.kind === 'dispatch').pop()
+  assert.equal(dispatch.args, 0)
+})

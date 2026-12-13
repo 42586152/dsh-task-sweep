@@ -747,3 +747,117 @@ test('45. a failed tool result is never pending work, but it still anchors the i
   assert.equal(empty.lastCallId, 'c3', 'the anchor survives an error-only window')
 })
 
+
+
+/* ------------------------------------------------------------------------------------------
+ * 0.2.7: historical run_code bodies (plan task 9).
+ * A run_code program is replayed on every later request; folding it must not disturb the
+ * pairing, the message count, or the position of anything else.
+ * --------------------------------------------------------------------------------------- */
+
+const argsCall = (callId, body, toolName = 'run_code') => ({
+  id: 'a-' + callId,
+  role: 'assistant',
+  source: { kind: 'model', provider: 'fake', model: 'm' },
+  content: [{ type: 'tool-call', id: callId, name: toolName, arguments: JSON.stringify(body) }],
+})
+
+const argsItems = () => [
+  userMessage(),
+  argsCall('c1', { description: '跑测试', code: 'x'.repeat(2000) }),
+  resultMessage('c1', [textBlock('y'.repeat(2000))]),
+  argsCall('c2', { description: '读文件', code: 'z'.repeat(2000) }),
+  resultMessage('c2', [textBlock('w'.repeat(2000))]),
+]
+
+test('0.2.7 a: a finished item\'s call bodies are folded, id and name kept, marker is valid JSON', () => {
+  const messages = argsItems()
+  const mark = markFor([messages[1], messages[2]], '第一项')
+  const plan = planRewrite(messages, mark, sweepConfig())
+
+  assert.equal(plan.messages.length, messages.length, 'the message count never changes')
+  assert.equal(plan.stats.argsSwept, 1, 'one call belongs to the finished item')
+  assert.ok(plan.stats.argsBytes > 1900, 'and its body is what was released: ' + plan.stats.argsBytes)
+
+  const folded = plan.messages[1]
+  const block = folded.content[0]
+  assert.equal(block.type, 'tool-call')
+  assert.equal(block.id, 'c1', 'the call id is the whole pairing')
+  assert.equal(block.name, 'run_code', 'the name is replayed too')
+  assert.equal(typeof block.arguments, 'string', 'arguments stays a JSON string, never a sentence')
+  const parsed = JSON.parse(block.arguments)
+  assert.match(parsed._swept, /\[参数已折叠\] run_code · 2\.0 KB · 跑测试/, 'size and purpose are in the marker')
+
+  // The call the finished item does not own is untouched, by identity.
+  assert.equal(plan.messages[3], messages[3], 'an unfinished item\'s call keeps its body')
+  assert.equal(plan.messages[4], messages[4])
+})
+
+test('0.2.7 b: an already-marked body is never recomputed (the prefix stays byte-identical)', () => {
+  const messages = argsItems()
+  const mark = markFor([messages[1], messages[2]], '第一项')
+  const first = planRewrite(messages, mark, sweepConfig())
+  const marked = first.messages[1].content[0].arguments
+
+  // Second request over the already-rewritten history: same marks, same window.
+  const second = planRewrite(first.messages, mark, sweepConfig())
+  assert.equal(second.stats.argsSwept, 0, 'nothing new to fold')
+  assert.equal(second.messages[1].content[0].arguments, marked, 'the marker is left exactly as it was')
+  assert.equal(second.stats.saveBytes, 0, 'and it does not claim the same saving twice')
+})
+
+test('0.2.7 c: foldToolArgs:false restores the old request byte for byte', () => {
+  const messages = argsItems()
+  const mark = markFor([messages[1], messages[2]], '第一项')
+  const plan = planRewrite(messages, mark, sweepConfig({ foldToolArgs: false }))
+  assert.equal(plan.stats.argsSwept, 0)
+  assert.equal(plan.messages[1], messages[1], 'the assistant message is returned by identity')
+})
+
+test('0.2.7 d: a body under toolArgsMinBytes is not worth its own marker line', () => {
+  const messages = [
+    userMessage(),
+    argsCall('c1', { description: 'tiny', code: 'x' }),
+    resultMessage('c1', [textBlock('y'.repeat(2000))]),
+  ]
+  const mark = markFor([messages[1], messages[2]], '小项')
+  const plan = planRewrite(messages, mark, sweepConfig({ toolArgsMinBytes: 512 }))
+  assert.equal(plan.stats.argsSwept, 0)
+  assert.equal(plan.messages[1], messages[1])
+})
+
+test('0.2.7 e: only run_code is folded; other tools keep their arguments', () => {
+  const messages = [
+    userMessage(),
+    argsCall('c1', { file_path: 'E:/x/y.md', limit: 50 }, 'read'),
+    resultMessage('c1', [textBlock('y'.repeat(2000))]),
+    argsCall('c2', { command: 'ls -la', description: 'list' }, 'ops_bash'),
+    resultMessage('c2', [textBlock('z'.repeat(2000))]),
+  ]
+  const mark = markFor([messages[1], messages[2], messages[3], messages[4]], '读与列目录')
+  const plan = planRewrite(messages, mark, sweepConfig())
+  assert.equal(plan.stats.argsSwept, 0)
+  assert.equal(plan.messages[1], messages[1])
+  assert.equal(plan.messages[3], messages[3])
+})
+
+test('0.2.7 f: object-shaped arguments work too (fixtures differ from the wire)', () => {
+  const messages = [
+    userMessage(),
+    { id: 'a-1', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'tool-call', id: 'c1', name: 'run_code', arguments: { description: '对象形态', code: 'q'.repeat(2000) } }] },
+    resultMessage('c1', [textBlock('y'.repeat(2000))]),
+  ]
+  const mark = markFor([messages[1], messages[2]], '对象形态')
+  const plan = planRewrite(messages, mark, sweepConfig())
+  assert.equal(plan.stats.argsSwept, 1)
+  assert.equal(typeof plan.messages[1].content[0].arguments, 'string')
+  assert.match(JSON.parse(plan.messages[1].content[0].arguments)._swept, /对象形态/)
+})
+
+test('0.2.7 g: keep:true protects the item\'s bodies with its results', () => {
+  const messages = argsItems()
+  const mark = markFor([messages[1], messages[2]], '保留项')
+  mark.keep = true
+  const plan = planRewrite(messages, mark, sweepConfig())
+  assert.equal(plan.stats.argsSwept, 0, 'a kept item is not a finished item')
+})
