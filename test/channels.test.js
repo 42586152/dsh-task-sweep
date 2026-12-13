@@ -93,3 +93,17 @@ test('the three switches are independent: one off does not disable the others', 
   const offOutput = planRewrite(messages, mark, cfg({ foldToolOutput: false }))
   assert.equal(offOutput.stats.cleaned, 0, 'only the switched-off channel stops')
 })
+
+test('tool-argument channel: the folded body keeps the tool schema shape', () => {
+  const config = cfg({ toolArgsMinBytes: 64 })
+  const plan = planToolArgs([userMessage(), bigCall()], config, { owners: owners() })
+  assert.equal(plan.stats.argsSwept, 1)
+  const content = plan.map.get(1)
+  const block = content.find((part) => part.type === 'tool-call')
+  const marker = block.arguments
+  assert.equal(typeof marker, 'string', 'the replacement is a JSON string')
+  const parsed = JSON.parse(marker)
+  assert.equal(Object.keys(parsed)[0], '_swept', 'the marker key stays first, so isFoldedArgs still sees it')
+  assert.equal(typeof parsed.code, 'string', 'run_code requires code: a folded call without it teaches the model a broken shape')
+})
+
