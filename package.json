@@ -1,7 +1,10 @@
 {
   "name": "dsh-task-sweep",
-  "version": "0.3.0",
-  "private": true,
+  "version": "0.3.2",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/42586152/dsh-task-sweep.git"
+  },
   "description": "Task-level context sweep for DeepSeek Harness: when one item of a multi-step task is done, replace that item's tool results (screenshots especially) in the OUTGOING request with one line of text. The session log is never modified. Default mode is observe.",
   "keywords": [
     "dsh",
@@ -16,17 +19,24 @@
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
   },
   "files": [
     "lib",
     "bin",
+    "locale/*.json",
     "cordis.patch.yml",
+    "icon.svg",
     "README.md",
-    "RESULTS.md"
+    "CHANGELOG.md"
   ],
   "bin": {
     "sweep-report": "./bin/sweep-report.mjs"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.1"
   },
   "dsh": {
     "bundle": {

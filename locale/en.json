@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Task sweep",
+    "description": "Folds a finished item's tool results, screenshots included, into one summary line in the outgoing request. The session log is never modified; observe mode reports what it would sweep without changing anything."
+  }
+}

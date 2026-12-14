@@ -777,7 +777,7 @@ test('0.2.7 a: a finished item\'s call bodies are folded, id and name kept, mark
 
   assert.equal(plan.messages.length, messages.length, 'the message count never changes')
   assert.equal(plan.stats.argsSwept, 1, 'one call belongs to the finished item')
-  assert.ok(plan.stats.argsBytes > 1900, 'and its body is what was released: ' + plan.stats.argsBytes)
+  assert.ok(plan.stats.argsBytes > 1800, 'and its body is what was released: ' + plan.stats.argsBytes)
 
   const folded = plan.messages[1]
   const block = folded.content[0]
@@ -791,6 +791,37 @@ test('0.2.7 a: a finished item\'s call bodies are folded, id and name kept, mark
   // The call the finished item does not own is untouched, by identity.
   assert.equal(plan.messages[3], messages[3], 'an unfinished item\'s call keeps its body')
   assert.equal(plan.messages[4], messages[4])
+})
+
+test('0.3.1 c: the folded shape keeps every required argument, so history never teaches a broken call', () => {
+  // The model reads its own history back. A placeholder that drops a required key is a
+  // broken call to imitate: run_code was folded down to {_swept, code}, and the model then
+  // emitted calls with no description at all, which the endpoint rejects as invalid.
+  const messages = argsItems()
+  const mark = markFor([messages[1], messages[2]], '第一项')
+  const plan = planRewrite(messages, mark, sweepConfig())
+  const parsed = JSON.parse(plan.messages[1].content[0].arguments)
+
+  for (const key of ['code', 'description']) {
+    assert.ok(key in parsed, 'the folded call still carries the required key: ' + key)
+  }
+  assert.equal(parsed.description, '[已折叠]', 'description carries the marker, not a payload')
+  assert.equal(Object.keys(parsed)[0], '_swept', 'the marker key still comes first')
+})
+
+test('0.3.2 d: a folded code body is inert, and points back at the original', () => {
+  // Two real failures behind this one: the model re-sent the folded value as a program and the
+  // evaluator threw "ReferenceError: 已折叠 is not defined"; and it had no way back to its own
+  // body. So code must start with a comment and carry the spill path when one is known.
+  const messages = argsItems()
+  const mark = markFor([messages[1], messages[2]], '第一项')
+  const plan = planRewrite(messages, mark, sweepConfig())
+  const parsed = JSON.parse(plan.messages[1].content[0].arguments)
+  assert.ok(/^\/\//.test(parsed.code), 'a mis-copied body is a comment, not an identifier: ' + parsed.code)
+
+  const pointed = planRewrite(messages, { ...mark, spill: 'E:/tmp/spill-x.jsonl' }, sweepConfig())
+  const withPath = JSON.parse(pointed.messages[1].content[0].arguments)
+  assert.match(withPath.code, /E:\/tmp\/spill-x\.jsonl/, 'the placeholder says where the original is')
 })
 
 test('0.2.7 b: an already-marked body is never recomputed (the prefix stays byte-identical)', () => {
