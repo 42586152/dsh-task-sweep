@@ -1,10 +1,34 @@
 # dsh-task-sweep
 
-多步任务里做完**一项**之后，把这一项在上下文里留下的工具结果（尤其是截图）从「发出去的请求」里换掉，只留一行 `[已完成] <摘要>`。
+一个 DeepSeek Harness（DSH）插件：多步任务里每完成**一项**，就把这一项在上下文里留下的工具结果（尤其是截图）从「发出去的请求」里换掉，只留一行 `[已完成] <摘要>`。
 
 **会话日志一个字节都不改。** 你随时能翻回去看原文、导出让别人看；插件只改每次真正发给模型的那份请求。
 
-## 实测效果
+## 安装
+
+任选一种：
+
+- **图形界面**：**设置 → 插件 → 安装**，填 `dsh-task-sweep`，点安装（需要时在插件页启用并重启）。
+- **命令行**：
+
+  ```powershell
+  dsh plugin --profile desktop add dsh-task-sweep
+  ```
+
+  `desktop` 换成本机的 profile 名（桌面版通常是 `desktop`；用 `dsh --profile web` 启动的填 `web`）。装完重启该 profile。
+- **从源码装**：`dsh plugin --profile desktop add github:42586152/dsh-task-sweep`
+
+npm：<https://www.npmjs.com/package/dsh-task-sweep> · 源码：<https://github.com/42586152/dsh-task-sweep>
+
+**装好默认是 `observe` 模式：只统计、不改任何请求。** 先去日志看真实数字，觉得靠谱再在 profile 的 `cordis.patch.yml` 里开 `apply`：
+
+```yaml
+- id: dsh-task-sweep
+  config:
+    mode: apply
+```
+
+## 效果与边界
 
 数字全部来自真实会话的插件审计日志（`storages/task-sweep/`），按每次请求的 bytesBefore / bytesAfter 求和：
 
@@ -17,6 +41,9 @@
 
 **边界也要说清楚**：十几步的短任务收益接近零（上下文才用到 5%–10% 时，省不省没区别）。这个插件是为长会话准备的。
 默认 `mode: observe` 只统计、不改请求；先看数字，再决定要不要开 `apply`。
+
+**适合谁**：几十步以上、读很多文件 / 截图 / 大输出的长会话与跨小时的桌面任务。
+**不适合谁**：短问答、单步任务、几步就完的活（收益接近 0）。
 
 > **红字：漏调 `finish_task` = 这一整轮零收益。** 边界完全由这个调用划定；从没被声明过的结果，插件既不清也不该清。
 >
