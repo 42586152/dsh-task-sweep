@@ -315,3 +315,23 @@ test('exported summary is JSON-serializable (a tool result must be)', () => {
   const report = summarizeSession({ sessionId: 's-1', events: [dispatch()], marks: [mark()] })
   assert.deepEqual(JSON.parse(JSON.stringify(report)), report)
 })
+
+test('0.3.3 P0-4: handleReportRequest honors an explicit session argument', () => {
+  const dir = newDir()
+  const event = (summary, ts) => JSON.stringify({
+    ts, kind: 'mark', summary, sweptResults: 1, sweptImages: 0, bytes: 1000, saveBytes: 900, saveTokens: 225,
+  })
+  writeFileSync(join(dir, logFileName('other-session')), event('OTHER ledger', 1000) + '\n', 'utf8')
+  writeFileSync(join(dir, logFileName('current-session')), event('CURRENT ledger', 2000) + '\n', 'utf8')
+
+  const other = handleReportRequest({ dir, args: { session: 'other-session' }, sessionId: 'current-session' })
+  assert.match(other, /OTHER ledger/)
+  assert.doesNotMatch(other, /CURRENT ledger/)
+
+  const trimmed = handleReportRequest({ dir, args: { session: '  other-session  ' }, sessionId: 'current-session' })
+  assert.match(trimmed, /OTHER ledger/, 'surrounding whitespace is trimmed')
+
+  const fallback = handleReportRequest({ dir, args: { session: '' }, sessionId: 'current-session' })
+  assert.match(fallback, /CURRENT ledger/)
+  assert.doesNotMatch(fallback, /OTHER ledger/, 'an empty session falls back to the current one')
+})

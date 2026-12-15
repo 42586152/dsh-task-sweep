@@ -6,6 +6,9 @@ import { join } from 'node:path'
 
 import { apply } from '../lib/index.js'
 import { DEFAULTS, REASONING_MARK } from '../lib/rewrite.js'
+import { createRuntime } from '../lib/runtime.js'
+import { registerFinishTask } from '../lib/features/finish-task.js'
+import { hasLoneSurrogate } from '../lib/text.js'
 
 const image = (bytes) => ({
   type: 'image',
@@ -592,7 +595,7 @@ test('the runtime-context snapshot shows pending work, then disappears after a m
   assert.equal(context.text({ agent: { session: { id: 's-c' } } }), '', 'a closed item leaves no pending text')
 })
 
-test('the prompt section is static and spells out the per-item rule (P5)', () => {
+test('the prompt section is static and spells out the per-item rule (P5 + 0.3.4)', async () => {
   const host = mount({ logDir: newDir(), mode: 'apply' })
   const section = host.section()
   assert.ok(section, 'a prompt section is registered')
@@ -604,6 +607,9 @@ test('the prompt section is static and spells out the per-item rule (P5)', () =>
   assert.match(section.text, /finish_task/)
   assert.match(section.text, /Desktop and GUI work/, 'desktop/screenshot work is called out')
   assert.match(section.text, /no summary/, 'the query form is documented')
+  assert.match(section.text, /the moment a verified step is complete/, 'fold immediately, at the verified step')
+  assert.match(section.text, /Before writing your final answer/, 'self-check before the final answer')
+  assert.match(section.text, /finish_task\(\{ auto: true \}\)/, 'auto summary is static and documented')
   assert.equal(mount({ logDir: newDir(), mode: 'apply' }).section().text, section.text,
     'apply wording is untouched by the observe branch (0.2.6)')
 
@@ -612,6 +618,14 @@ test('the prompt section is static and spells out the per-item rule (P5)', () =>
   assert.equal(context.text(undefined), '', 'a missing assembly must not throw')
   assert.equal(context.text({ agent: null }), '')
   assert.equal(context.text({ agent: { session: { id: 'unknown-session' } } }), '')
+
+  const list = messages()
+  host.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-p5', messages: list }, () => 'NEXT')
+  assert.equal(host.section().text, section.text, 'pending data never changes the section')
+  await host.tools.get('finish_task').execute({}, {
+    agent: { id: 's-p5', session: { id: 's-p5', deriveMessages: () => list } },
+  })
+  assert.equal(host.section().text, section.text, 'a finish_task query never changes the section')
 })
 
 test('observe mode ships one line instead of the nine rules (0.2.6, plan task 8)', () => {
@@ -631,6 +645,7 @@ test('observe mode ships one line instead of the nine rules (0.2.6, plan task 8)
   // And apply is byte-for-byte what it was.
   assert.ok(applyText.length > 1500, 'apply still carries the full manual')
   assert.match(applyText, /ONE ITEM = ONE VERIFIED STEP/)
+  assert.notEqual(applyText, observeText, 'apply and observe keep distinct texts')
 
   // Same section name and order: switching modes must not re-register under a new slot.
   assert.equal(observe.section().name, apply.section().name)
@@ -647,6 +662,59 @@ test('observe mode ships one line instead of the nine rules (0.2.6, plan task 8)
   assert.ok(tokens(applyText) > 400, 'apply is the full manual')
   assert.ok(tokens(observeText) <= 35, 'observe section is ~30 tokens, got ' + tokens(observeText))
   assert.ok(tokens(applyText) - tokens(observeText) > 400, 'observe saves ~460 tokens per request')
+})
+
+test('0.3.4 phase 1: the tail hint only changes the last foldable result copy (injection guard)', () => {
+  const dir = newDir()
+  const host = mount({
+    logDir: dir, mode: 'apply', contextReminder: false,
+    keepRecentImages: 0, keepRecentResults: 0, remindMinResults: 1, remindMinBytes: 2048,
+  })
+  const list = messages()
+  const snapshot = JSON.stringify(list)
+  const sectionBefore = host.section().text
+  const captures = []
+  const runtime = { adapterStream: (options) => { captures.push(options); return 'STREAM' } }
+  const send = () => host.streamListener().call(runtime, { sessionId: 's-inject', messages: list }, () => 'NEXT')
+  assert.equal(send(), 'STREAM')
+  assert.equal(send(), 'STREAM')
+  assert.equal(captures.length, 2)
+  assert.equal(JSON.stringify(list), snapshot, 'the original messages are never mutated')
+  assert.equal(host.section().text, sectionBefore, 'the hint never enters the prompt section')
+  assert.equal(host.contextProvider(), undefined, 'default off: no runtime-context snapshot')
+  assert.ok(!sectionBefore.includes('[dsh-task-sweep]'), 'the static section never carries the hint')
+  for (const captured of captures) {
+    assert.equal(captured.messages.length, list.length, 'no message is added or removed')
+    for (let index = 0; index < list.length - 1; index += 1) {
+      assert.equal(captured.messages[index], list[index], 'prefix message ' + index + ' is unchanged')
+    }
+    assert.notEqual(captured.messages.at(-1), list.at(-1), 'only the last result is copied')
+    const tail = captured.messages.at(-1)
+    const originalTail = list.at(-1)
+    assert.equal(tail.content.length, originalTail.content.length + 1, 'one hint block is added')
+    assert.deepEqual(tail.content.slice(0, -1), originalTail.content, 'payload blocks stay intact')
+    assert.match(tail.content.at(-1).text, /^\[dsh-task-sweep\] /)
+    assert.ok(!JSON.stringify(captured.messages.slice(0, -1)).includes('[dsh-task-sweep]'),
+      'the hint does not leak into any earlier message')
+  }
+  assert.deepEqual(captures[0].messages.slice(0, -1), captures[1].messages.slice(0, -1),
+    'a second request leaves the prefix unchanged')
+  assert.equal(captures[0].messages.at(-1).content.at(-1).text, captures[1].messages.at(-1).content.at(-1).text,
+    'the same pending state sends the same line')
+
+  const withContext = mount({
+    logDir: newDir(), mode: 'apply', contextReminder: true,
+    keepRecentImages: 0, keepRecentResults: 0, remindMinResults: 1, remindMinBytes: 2048,
+  })
+  withContext.streamListener().call(
+    { adapterStream: () => 'STREAM' },
+    { sessionId: 's-inject-ctx', messages: messages() },
+    () => 'NEXT',
+  )
+  const contextText = withContext.contextProvider().text({ agent: { session: { id: 's-inject-ctx' } } })
+  assert.match(contextText, /finish_task/, 'the opt-in runtime reminder still speaks')
+  assert.ok(!contextText.includes('[dsh-task-sweep]'), 'the tail hint never enters the runtime context')
+  assert.ok(!withContext.section().text.includes('[dsh-task-sweep]'))
 })
 
 test('a mark records what it claims and what the sweep really removes', async () => {
@@ -1159,7 +1227,7 @@ test('0.1.13: a request no mark can match must still carry the tail hint', async
   assert.equal(returned, 'STREAM', 'before 0.1.13 this returned NEXT and the nudge never left')
   assert.ok(captured, 'the hinted request was dispatched')
   const tailText = captured.messages[captured.messages.length - 1].content.slice(-1)[0].text
-  assert.match(tailText, /^！先 finish_task：1 条\//)
+  assert.match(tailText, /^\[dsh-task-sweep\] 先 finish_task 收尾：1 条\//)
 
   const lines = readJsonl(logFileFor(dir, 'log-s'))
   assert.ok(lines.some((l) => l.kind === 'skip' && l.reason === 'no-key-match'), 'the skip is still recorded')
@@ -1263,7 +1331,7 @@ test('59. the runtime-context snapshot at the tail does not hide the re-anchor n
   const tailSnapshot = captured.messages[captured.messages.length - 1]
   assert.equal(tailSnapshot.role, 'user')
   assert.equal(JSON.stringify(tailSnapshot), JSON.stringify(rebuilt[rebuilt.length - 1]), 'the snapshot is untouched')
-  const withHint = captured.messages.filter((m) => m.role === 'tool' && /压缩后边界丢了/.test(JSON.stringify(m.content)))
+  const withHint = captured.messages.filter((m) => m.role === 'tool' && /压缩后边界丢失/.test(JSON.stringify(m.content)))
   assert.equal(withHint.length, 1, 'exactly one result carries the re-anchor line')
 })
 
@@ -1694,7 +1762,7 @@ test('66. a failed result is not pending work, and the query names the real reas
     { sessionId: 's-mix', messages: list }, () => 'NEXT')
   const tail = captured.messages[captured.messages.length - 1].content
   const tailText = tail[tail.length - 1].text
-  assert.match(tailText, /^！先 finish_task：1 条\//, 'one foldable result, not two: ' + tailText)
+  assert.match(tailText, /^\[dsh-task-sweep\] 先 finish_task 收尾：1 条\//, 'one foldable result, not two: ' + tailText)
 })
 
 
@@ -1966,4 +2034,313 @@ test('0.2.7 j: foldToolArgs:false keeps every body, and the request is not rewri
   assert.match(String(call.arguments), /x{100}/, 'the body is still there')
   const dispatch = readJsonl(logFileFor(dir, 'log-s')).filter((line) => line.kind === 'dispatch').pop()
   assert.equal(dispatch.args, 0)
+})
+
+test('0.3.3 P0-1: withoutOwnReceipts drops a warning-prefixed finish_task receipt', () => {
+  const rt = createRuntime({ logger: { warn() {} } }, { logDir: newDir(), spill: false })
+  const list = [
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'f1', name: 'finish_task', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'f1', content: '⚠️ 已完成：测试（本项 1 条结果）' },
+  ]
+  assert.equal(rt.withoutOwnReceipts(list).messages.length, 1, 'only the assistant call remains')
+  const ordinary = [
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'run_code', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'c1', content: '已完成：真实输出（2000 B）' },
+  ]
+  assert.equal(rt.withoutOwnReceipts(ordinary).messages.length, 2, 'ordinary output is not filtered by text')
+})
+
+test('0.3.3 P0-1: a warning-prefixed receipt is not pending work on the next call', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = messages()
+  const exec = { agent: { id: 's-warn', session: { id: 's-warn', deriveMessages: () => list } } }
+  const first = await host.tools.get('finish_task').execute('第一项', exec)
+  assert.match(first, /^⚠️ /)
+  list.push({
+    id: 'a-warn', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c-warn', name: 'finish_task', arguments: {} }],
+  })
+  list.push({
+    id: 'r-warn', role: 'tool', toolCallId: 'c-warn', isError: false, source: { kind: 'tool', callId: 'c-warn' },
+    content: [textBlock(first)],
+  })
+  const query = await host.tools.get('finish_task').execute({}, exec)
+  assert.doesNotMatch(query, /本项已有 1 条结果/)
+  assert.match(query, /这一项还没有工具结果，或者都已收尾/)
+})
+
+test('0.3.3 P0-3: includePrevious does not count results after the latest user message', async () => {
+  const host = mount({ logDir: newDir(), mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
+  const user = (id, value) => ({ id, role: 'user', source: { kind: 'user' }, content: [textBlock(value)] })
+  const call = (id) => ({
+    id: 'a-' + id, role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c' + id, name: 'run_code', arguments: {} }],
+  })
+  const result = (id) => ({
+    id: 'r-' + id, role: 'tool', toolCallId: 'c' + id, isError: false, source: { kind: 'tool', callId: 'c' + id },
+    content: [textBlock('x'.repeat(1000))],
+  })
+  const list = [user('u1', 'first'), call('1'), result('1'), user('u2', 'second'), call('2'), result('2'), call('3'), result('3')]
+  const first = await finish(host, 's-inc', list, { summary: 'item1' })
+  assert.match(first, /已完成：item1/)
+  list.push(call('4'), result('4'))
+  const second = await finish(host, 's-inc', list, { summary: 'item2', includePrevious: true })
+  assert.match(second, /已完成：item2/)
+  assert.doesNotMatch(second, /在此前用户消息之前/)
+})
+
+test('0.3.3 P0-3: includePrevious counts results before the latest user message once', async () => {
+  const host = mount({ logDir: newDir(), mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
+  const user = (id, value) => ({ id, role: 'user', source: { kind: 'user' }, content: [textBlock(value)] })
+  const call = (id) => ({
+    id: 'a-' + id, role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c' + id, name: 'run_code', arguments: {} }],
+  })
+  const result = (id) => ({
+    id: 'r-' + id, role: 'tool', toolCallId: 'c' + id, isError: false, source: { kind: 'tool', callId: 'c' + id },
+    content: [textBlock('x'.repeat(1000))],
+  })
+  const list = [user('u1', 'first'), call('1'), result('1'), user('u2', 'second'), call('2'), result('2')]
+  const first = await finish(host, 's-inc2', list, { summary: 'first topic' })
+  assert.match(first, /已完成：first topic/)
+  list.push(call('3'), result('3'), user('u3', 'third'), call('4'), result('4'))
+  const second = await finish(host, 's-inc2', list, { summary: 'second topic', includePrevious: true })
+  assert.match(second, /已完成：second topic/)
+  assert.match(second, /其中 1 条在此前用户消息之前/)
+  assert.doesNotMatch(second, /其中 2 条在此前用户消息之前/)
+})
+
+test('0.3.3 P0-5: one finish_task remembers its receipt exactly once', async () => {
+  const dir = newDir()
+  const tools = new Map()
+  const ctx = {
+    logger: { warn() {} },
+    inject(deps, callback) {
+      const scope = {}
+      if (deps.includes('tools')) scope.tools = { register: (definition) => tools.set(definition.name, definition) }
+      callback(scope)
+    },
+  }
+  const rt = createRuntime(ctx, { logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0, spill: false })
+  registerFinishTask(ctx, rt)
+  const list = messages()
+  const reply = await tools.get('finish_task').execute({ summary: 'one' }, {
+    agent: { session: { id: 's-one', deriveMessages: () => list } },
+  })
+  assert.match(reply, /已完成：one/)
+  assert.equal(rt.pendingReceipts.get('s-one')?.length ?? 0, 1, 'the receipt ring holds one copy')
+})
+
+test('0.3.3 P0-6: unsafe session ids get distinct paths while safe ids keep the old ones', () => {
+  const dir = newDir()
+  const rt = createRuntime({ logger: { warn() {} } }, { logDir: dir, spill: false })
+  assert.notEqual(rt.spillDir('session/a'), rt.spillDir('session?a'))
+  assert.notEqual(rt.reasoningStatePath('session/a'), rt.reasoningStatePath('session?a'))
+  assert.notEqual(rt.spillDir('x'.repeat(80) + 'a'), rt.spillDir('x'.repeat(80) + 'b'))
+  assert.equal(rt.spillDir('abc-123'), join(dir, 'spill', 'abc-123'))
+  assert.equal(rt.reasoningStatePath('abc-123'), join(dir, 'reasoning-abc-123.json'))
+})
+
+const runCodeMessages = (description, callId = 'c1', name = 'run_code', args) => [
+  { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+  {
+    id: 'a-1',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{
+      type: 'tool-call',
+      id: callId,
+      name,
+      arguments: args ?? { description },
+    }],
+  },
+  {
+    id: 'r-1',
+    role: 'tool',
+    toolCallId: callId,
+    isError: false,
+    source: { kind: 'tool', callId },
+    content: [textBlock('done'), image(180000)],
+  },
+]
+
+test('0.3.4 phase 2: finish_task schema exposes auto and keeps the query semantics', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
+  const definition = host.tools.get('finish_task')
+  assert.equal(definition.parameters.properties.auto.type, 'boolean')
+  assert.equal(definition.parameters.additionalProperties, false)
+  assert.match(definition.description, /auto:true/)
+  const applyDefinition = mount({ logDir: newDir(), mode: 'apply' }).tools.get('finish_task')
+  assert.match(applyDefinition.description, /auto:true/)
+
+  const list = messages()
+  const exec = { agent: { id: 's-auto-q', session: { id: 's-auto-q', deriveMessages: () => list } } }
+  const empty = await host.tools.get('finish_task').execute({}, exec)
+  assert.match(empty, /待清/)
+  const off = await host.tools.get('finish_task').execute({ auto: false }, exec)
+  assert.match(off, /待清/)
+  assert.equal(readdirSync(dir).filter((name) => name.startsWith('marks-')).length, 0,
+    'a query and auto:false write no mark')
+})
+
+test('0.3.4 phase 2: auto uses the newest claimed run_code description in mark, spill and history', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = runCodeMessages('  跑通  登录\n测试  ')
+  const sid = 's-auto-desc'
+  const exec = { agent: { id: sid, session: { id: sid, deriveMessages: () => list } } }
+  const receipt = await host.tools.get('finish_task').execute({ auto: true }, exec)
+  assert.match(receipt, /^已完成：跑通 登录 测试/, 'the receipt carries the compressed description')
+  const match = receipt.match(/；原文：(.+?)）$/)
+  assert.ok(match, 'the receipt still carries the spill locator: ' + receipt)
+  const spilled = JSON.parse(readFileSync(match[1], 'utf8'))
+  assert.equal(spilled.summary, '跑通 登录 测试', 'the spill payload uses the same summary')
+  const mark = readJsonl(marksFileFor(dir)).find((line) => line.sessionId === sid)
+  assert.equal(mark.summary, '跑通 登录 测试')
+  const markLog = readJsonl(logFileFor(dir, 'log-s-auto-desc')).find((line) => line.kind === 'mark')
+  assert.equal(markLog.auto, true, 'the mark log records that the summary was automatic')
+
+  let captured = null
+  host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: sid, messages: list },
+    () => 'NEXT',
+  )
+  assert.ok(captured, 'the next request is rewritten')
+  assert.match(JSON.stringify(captured.messages), /\[已完成\] 跑通 登录 测试/,
+    'the folded history marker uses the same automatic summary')
+})
+
+test('0.3.4 phase 2: auto picks the newest claimed call and falls back when it is not usable', async () => {
+  const host = mount({ logDir: newDir(), mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
+  const run = (sid, list) => host.tools.get('finish_task').execute({ auto: true }, {
+    agent: { id: sid, session: { id: sid, deriveMessages: () => list } },
+  })
+  const twoCalls = [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+    { id: 'a-1', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c1', name: 'run_code', arguments: { description: '第一步' } }] },
+    { id: 'r-1', role: 'tool', toolCallId: 'c1', source: { kind: 'tool', callId: 'c1' }, content: [textBlock('one')] },
+    { id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c2', name: 'run_code', arguments: { description: '第二步' } }] },
+    { id: 'r-2', role: 'tool', toolCallId: 'c2', source: { kind: 'tool', callId: 'c2' }, content: [textBlock('two')] },
+  ]
+  const newest = await run('s-auto-multi', twoCalls)
+  assert.match(newest, /^已完成：第二步/)
+
+  const newestNotRunCode = [
+    ...runCodeMessages('旧描述', 'c1'),
+    { id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c2', name: 'read_image', arguments: { description: '不是 run_code' } }] },
+    { id: 'r-2', role: 'tool', toolCallId: 'c2', source: { kind: 'tool', callId: 'c2' }, content: [textBlock('image info')] },
+  ]
+  const fallback = await run('s-auto-other', newestNotRunCode)
+  assert.match(fallback, /^已完成：自动收尾（2 条结果）/)
+
+  const emptyDescription = runCodeMessages('旧描述', 'c1').concat([
+    { id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c2', name: 'run_code', arguments: { description: '   ' } }] },
+    { id: 'r-2', role: 'tool', toolCallId: 'c2', source: { kind: 'tool', callId: 'c2' }, content: [textBlock('blank')] },
+  ])
+  const empty = await run('s-auto-blank', emptyDescription)
+  assert.match(empty, /^已完成：自动收尾（2 条结果）/)
+})
+
+test('0.3.4 phase 2: auto clamps a long emoji description without a lone surrogate', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = runCodeMessages('😀'.repeat(200) + 'x')
+  const sid = 's-auto-emoji'
+  const reply = await host.tools.get('finish_task').execute({ auto: true }, {
+    agent: { id: sid, session: { id: sid, deriveMessages: () => list } },
+  })
+  assert.match(reply, /^已完成：😀/)
+  const mark = readJsonl(marksFileFor(dir)).find((line) => line.sessionId === sid)
+  assert.ok(mark.summary.length <= 300, 'clamped to SUMMARY_CODE_UNITS')
+  assert.equal(hasLoneSurrogate(mark.summary), false, 'no lone surrogate')
+})
+
+test('0.3.4 phase 2: an explicit summary, text or string argument wins over auto', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
+  const list = runCodeMessages('自动描述')
+  const sid = 's-auto-explicit'
+  const exec = { agent: { id: sid, session: { id: sid, deriveMessages: () => list } } }
+  const tool = host.tools.get('finish_task')
+  const first = await tool.execute({ auto: true, summary: '显式摘要' }, exec)
+  assert.match(first, /^已完成：显式摘要/)
+  const firstMark = readJsonl(marksFileFor(dir)).filter((line) => line.sessionId === sid).at(-1)
+  assert.equal(firstMark.summary, '显式摘要')
+  assert.equal(readJsonl(logFileFor(dir, 'log-s-auto-explicit')).filter((line) => line.kind === 'mark').at(-1).auto, undefined,
+    'an explicit summary does not claim auto usage')
+
+  const second = await tool.execute({ auto: true, text: '兼容摘要' }, exec)
+  assert.match(second, /参数用了 text/)
+  assert.match(second, /已完成：兼容摘要/)
+  const third = await tool.execute('字符串摘要', exec)
+  assert.match(third, /参数是字符串/)
+  assert.match(third, /已完成：字符串摘要/)
+})
+
+test('0.3.4 phase 2: auto combines with keep and includePrevious without losing the summary', async () => {
+  const host = mount({ logDir: newDir(), mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
+  const sid = 's-auto-combo'
+  const list = runCodeMessages('组合步骤')
+  const exec = { agent: { id: sid, session: { id: sid, deriveMessages: () => list } } }
+  const tool = host.tools.get('finish_task')
+  const kept = await tool.execute({ auto: true, keep: true }, exec)
+  assert.match(kept, /^已完成：组合步骤/)
+  assert.match(kept, /keep:true/)
+  list.push({
+    id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c2', name: 'run_code', arguments: { description: '下一步' } }],
+  })
+  list.push({
+    id: 'r-2', role: 'tool', toolCallId: 'c2', source: { kind: 'tool', callId: 'c2' },
+    content: [textBlock('more')],
+  })
+  const crossed = await tool.execute({ auto: true, includePrevious: true }, exec)
+  assert.match(crossed, /^已完成：下一步/)
+  assert.match(crossed, /本项 1 条结果/)
+})
+
+test('0.3.4 phase 2: an auto receipt is discounted and never becomes pending work', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply' })
+  const list = runCodeMessages('自动收尾的步骤')
+  const sid = 's-auto-receipt'
+  const exec = { agent: { id: sid, session: { id: sid, deriveMessages: () => list } } }
+  const receipt = await host.tools.get('finish_task').execute({ auto: true }, exec)
+  assert.match(receipt, /^已完成：自动收尾的步骤/)
+  const noMore = await host.tools.get('finish_task').execute({ auto: true }, exec)
+  assert.match(noMore, /^已完成：自动收尾（本项没有新的工具结果）/)
+  list.push({
+    id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' },
+    content: [{ type: 'tool-call', id: 'c2', name: 'finish_task', arguments: { auto: true } }],
+  })
+  list.push({
+    id: 'r-2', role: 'tool', toolCallId: 'c2', isError: false, source: { kind: 'tool', callId: 'c2' },
+    content: [textBlock(receipt)],
+  })
+  const query = await host.tools.get('finish_task').execute({}, exec)
+  assert.doesNotMatch(query, /本项已有 1 条结果/)
+  assert.match(query, /这一项还没有工具结果，或者都已收尾/)
+})
+
+test('0.3.4 phase 2: auto on a lost boundary still resets with the deterministic fallback', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply' })
+  const sid = 's-auto-lost'
+  const list = runCodeMessages('旧项')
+  const exec = { agent: { id: sid, session: { id: sid, deriveMessages: () => list } } }
+  await host.tools.get('finish_task').execute({ summary: '压缩前' }, exec)
+  const rebuilt = runCodeMessages('新描述', 'c9')
+  const reply = await host.tools.get('finish_task').execute({ auto: true }, {
+    agent: { id: sid, session: { id: sid, deriveMessages: () => rebuilt } },
+  })
+  assert.match(reply, /^已完成：自动收尾（上一项的边界已随历史重建消失/)
+  const mark = readJsonl(marksFileFor(dir)).filter((line) => line.sessionId === sid).at(-1)
+  assert.equal(mark.summary, '自动收尾')
+  assert.equal(mark.resultKeys.length, 0, 'the boundary-lost branch still claims nothing')
+  const markLog = readJsonl(logFileFor(dir, 'log-s-auto-lost')).filter((line) => line.kind === 'mark').at(-1)
+  assert.equal(markLog.boundaryLost, true)
+  assert.equal(markLog.auto, true)
 })

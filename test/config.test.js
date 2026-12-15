@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { Config } from '../lib/config.js'
+import { VERSION } from '../lib/meta.js'
 import { resolveConfig } from '../lib/rewrite.js'
 
 // 0.3.0: the settings page is the Host's auto-generated one. It renders exactly the
@@ -62,4 +64,10 @@ test('the folded-away duplicate defaults for the other channels never appear as 
   for (const hidden of ['mode', 'minBytes', 'protectTools', 'keepRecentImages', 'hintShowSaving']) {
     assert.ok(!keys.includes(hidden), hidden + ' stays a YAML-only setting')
   }
+})
+
+test('0.3.4: the reported VERSION matches package.json', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(VERSION, pkg.version)
+  assert.equal(VERSION, '0.3.4')
 })

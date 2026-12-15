@@ -143,7 +143,7 @@ observe 会话每请求为一个用不上的功能付 **≈ 762 token**。
 
 observe 的那一行是 **`Nothing is collapsed here: finish_task({}) only reports what folding would save.`**——
 工具是 resident 的，模型看得见 `finish_task` 却找不到说明会更困惑，一行状态比 530 字手册精确。
-四个参数的说明（`summary` / `keep` / `includePrevious` / `snoozeTurns`）**两边都原样保留**：砍短了模型会少用这几个出口。
+五个参数的说明（`summary` / `auto` / `keep` / `includePrevious` / `snoozeTurns`）**两边都原样保留**：砍短了模型会少用这几个出口。
 
 ### 调用形态（0.1.6 起不再是坑）
 
@@ -153,6 +153,10 @@ observe 的那一行是 **`Nothing is collapsed here: finish_task({}) only repor
 实测代价：一次 66 步、34 张截图的桌面任务因此整轮零收益（10.6 MB 未清）。
 
 0.1.6 起：裸字符串按摘要处理，但回执前面会加 `⚠️ 参数是字符串，正确形态是 finish_task({ summary: "..." })`，并写一条 `coerce-args` 日志。
+
+### 自动摘要（0.3.4，`auto: true`）
+
+不想写摘要时可以调用 `finish_task({ auto: true })`：插件取这一项最新认领的 `run_code` 调用的 `description`（压缩空白、限 300 code units）作为摘要；找不到可用 description 时用确定性兜底 `自动收尾（N 条结果）`。显式 `summary`（或旧的 `text` / 字符串写法）始终优先。`auto: false`、省略 auto 或空调用仍是原来的只读查询。
 
 ### 结果落在「上一条用户消息」之前时
 

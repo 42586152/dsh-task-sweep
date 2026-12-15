@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-sweep",
-  "version": "0.3.2",
+  "version": "0.3.4",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/42586152/dsh-task-sweep.git"

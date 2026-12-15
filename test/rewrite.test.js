@@ -14,6 +14,7 @@ import {
   attachHint,
   pendingResults,
   planRewrite,
+  planToolArgs,
   reminderText,
   resolveConfig,
   resultKey,
@@ -22,6 +23,7 @@ import {
   toolNamesByCallId,
 } from '../lib/rewrite.js'
 import { migrateKey } from '../lib/marks.js'
+import { hasLoneSurrogate } from '../lib/text.js'
 
 const image = (bytes) => ({
   type: 'image',
@@ -607,7 +609,7 @@ test('38. step-sized text folds by default (cleanAllText), tiny text still stays
   assert.ok(kept.stats.tooSmall >= 1)
 })
 
-test('39. pendingHint (0.1.22): one short line with the pending count, saving only on request', () => {
+test('39. pendingHint (0.3.4): a tagged one-line nudge with the pending count, saving only on request', () => {
   assert.equal(pendingHint({ results: 0, bytes: 0, saveTokens: 0 }), '')
   assert.equal(pendingHint({ results: 0, bytes: 9000, saveTokens: 900 }), '')
 
@@ -615,17 +617,19 @@ test('39. pendingHint (0.1.22): one short line with the pending count, saving on
   // still goes out, and it must not invent a saving figure it cannot compute.
   // 0.1.22: the pending count and size are back; only the saving figure stays opt-in.
   const unknown = pendingHint({ results: 3, bytes: 4000, saveTokens: 0 })
-  assert.match(unknown, /3 条/)
-  assert.match(unknown, /4KB/)
+  assert.match(unknown, /^\[dsh-task-sweep\] 先 finish_task 收尾：3 条\/4KB$/)
   assert.ok(!/省/.test(unknown), 'no saving claim when nothing can be claimed')
   const hint = pendingHint({ results: 12, bytes: 33030, saveTokens: 8200 })
-  assert.match(hint, /12 条/)
-  assert.match(hint, /32KB/)
+  assert.match(hint, /^\[dsh-task-sweep\] 先 finish_task 收尾：12 条\/32KB$/)
   assert.ok(!/省/.test(hint), 'no invoice on the nudge: ' + hint)
-  assert.ok(hint.length <= 45, 'at most 45 characters: ' + hint.length + ' -> ' + hint)
-  assert.ok(Buffer.byteLength(hint, 'utf8') <= 90, 'tail line stays cheap: ' + Buffer.byteLength(hint, 'utf8') + ' B')
+  assert.ok(hint.length <= 70, 'at most 70 code units: ' + hint.length + ' -> ' + hint)
+  assert.ok(Buffer.byteLength(hint, 'utf8') <= 160, 'tail line stays cheap: ' + Buffer.byteLength(hint, 'utf8') + ' B')
   assert.match(pendingHint({ results: 2, bytes: 700, saveTokens: 400 }), /2 条/)
-  assert.match(pendingHint({ results: 12, bytes: 33030, saveTokens: 8200 }, { showSaving: true }), /省 8\.2k/)
+  assert.match(pendingHint({ results: 12, bytes: 33030, saveTokens: 8200 }, { showSaving: true }),
+    /^\[dsh-task-sweep\] 先 finish_task 收尾：12 条\/32KB（省 8\.2k）$/)
+  const lost = pendingHint({ results: 2, bytes: 0, saveTokens: 0, boundaryLost: true })
+  assert.equal(lost, '[dsh-task-sweep] 压缩后边界丢失，先 finish_task 折一次重新立锚')
+  assert.ok(lost.length <= 70 && Buffer.byteLength(lost, 'utf8') <= 160)
 })
 
 test('40. attachHint rides the newest foldable result, never mutates or touches folded/error results', () => {
@@ -639,6 +643,11 @@ test('40. attachHint rides the newest foldable result, never mutates or touches 
   assert.equal(out[4].content[1].text, '〔hint〕')
   assert.equal(out[2], messages[2], 'the other results are untouched objects')
   assert.equal(messages[4].content.length, 1, 'input never mutated')
+
+  const asString = messages.map((message, index) => (index === 4 ? { ...message, content: 'second output' } : message))
+  const stringOut = attachHint(asString, '〔hint〕')
+  assert.equal(stringOut[4].content, 'second output\n\n〔hint〕', 'string content gets a blank line before the hint')
+  assert.equal(asString[4].content, 'second output', 'string input never mutated')
 
   const failed = { ...b, isError: true, content: [textBlock('boom')] }
   const withError = [userMessage(), callMessage('c1', 'run_code'), a, callMessage('c2', 'run_code'), failed]
@@ -709,14 +718,16 @@ test('43. pendingResults honors crossUserMessages, and the default stays conserv
 test('44. pendingHint escalates its wording once the model has ignored it', () => {
   const counts = { results: 7, bytes: 10811, saveTokens: 12502 }
   const first = pendingHint(counts, { streak: 1 })
-  assert.match(first, /^！先 finish_task：/)
+  assert.match(first, /^\[dsh-task-sweep\] 先 finish_task 收尾：/)
   assert.match(first, /7 条/)
   assert.ok(!/已催/.test(first))
   const nagged = pendingHint(counts, { streak: 3 })
-  assert.match(nagged, /已催 3 次/)
-  assert.match(nagged, /finish_task/)
-  assert.ok(nagged.length <= 45, 'still one short line: ' + nagged.length + ' -> ' + nagged)
-  assert.ok(Buffer.byteLength(nagged, 'utf8') <= 90, 'still a tail line: ' + Buffer.byteLength(nagged, 'utf8') + ' B')
+  assert.match(nagged, /^\[dsh-task-sweep\] 已催 3 次，请现在收尾：finish_task 折 7 条\//)
+  assert.ok(nagged.length <= 70, 'still one short line: ' + nagged.length + ' -> ' + nagged)
+  assert.ok(Buffer.byteLength(nagged, 'utf8') <= 160, 'still a tail line: ' + Buffer.byteLength(nagged, 'utf8') + ' B')
+  const lost = pendingHint({ results: 4, bytes: 0, saveTokens: 0, boundaryLost: true }, { streak: 4 })
+  assert.equal(lost, '[dsh-task-sweep] 已催 4 次，压缩后边界丢失，先 finish_task 折一次重新立锚')
+  assert.ok(lost.length <= 70 && Buffer.byteLength(lost, 'utf8') <= 160)
 })
 
 test('45. a failed tool result is never pending work, but it still anchors the item (C12)', () => {
@@ -891,4 +902,17 @@ test('0.2.7 g: keep:true protects the item\'s bodies with its results', () => {
   mark.keep = true
   const plan = planRewrite(messages, mark, sweepConfig())
   assert.equal(plan.stats.argsSwept, 0, 'a kept item is not a finished item')
+})
+
+test('0.3.3 P0-2: argsPurpose truncation never leaves a lone surrogate', () => {
+  const description = 'a'.repeat(59) + '😀'
+  const messages = [{
+    role: 'assistant',
+    content: [{ type: 'tool-call', id: 'c9', name: 'run_code', arguments: JSON.stringify({ code: 'console.log(1)', description }) }],
+  }]
+  const owners = new Map([['c9', { spill: undefined }]])
+  const plan = planToolArgs(messages, { foldToolArgs: true, foldToolArgsFor: ['run_code'], toolArgsMinBytes: 1 }, { owners })
+  const parsed = JSON.parse(plan.map.get(0)[0].arguments)
+  assert.equal(hasLoneSurrogate(parsed._swept), false, 'the marker text is valid Unicode')
+  assert.ok(parsed._swept.endsWith(' · ' + 'a'.repeat(59)), 'the cut emoji is dropped whole, not split')
 })
