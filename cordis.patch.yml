@@ -1,6 +1,6 @@
 # dsh-task-sweep —— DSH bundle patch
 #
-# One agent tool (finish_task), one llm/stream listener, and two prompt registrations
+# One agent tool (fold_step), one llm/stream listener, and two prompt registrations
 # (a static rule section, about 180 tokens of cached text, plus a short dynamic
 # "pending" runtime-context line). Nothing else:
 #   - no session storage writes: the session log stays byte-identical

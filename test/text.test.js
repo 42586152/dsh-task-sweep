@@ -1,7 +1,7 @@
 /**
  * text.js + the summary path: never let a lone surrogate reach the session history.
  *
- * MEASURED FAILURE (2026-12-06, BUG-REPORT-20261206-lone-surrogate.md): a finish_task
+ * MEASURED FAILURE (2026-12-06, BUG-REPORT-20261206-lone-surrogate.md): a fold_step
  * summary was cut with rawSummary.slice(0, 300). Code units, not characters — so when
  * code unit 300 happened to be the first half of an emoji, the mark stored a lone high
  * surrogate. That summary is written back into the outgoing history as
@@ -151,13 +151,13 @@ test('clampText cuts then scrubs, and is idempotent', () => {
 })
 
 // ---------------------------------------------------------------------------
-// the real path: finish_task -> mark file -> rewritten history
+// the real path: fold_step -> mark file -> rewritten history
 
 test('a summary cut inside an emoji never reaches the mark file as a lone surrogate', async () => {
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'observe' })
   const list = messages()
-  const reply = await host.tools.get('finish_task').execute(
+  const reply = await host.tools.get('fold_step').execute(
     { summary: brokenSummary },
     { agent: { id: 's-sx', session: { id: 's-sx', deriveMessages: () => list } } },
   )
@@ -179,7 +179,7 @@ test('a summary with an intact emoji keeps it whole', async () => {
   const host = mount({ logDir: dir, mode: 'observe' })
   const list = messages()
   const summary = '\u{1F512} 锁好了 ' + 'x'.repeat(288) + '\u{1F600}'
-  await host.tools.get('finish_task').execute(
+  await host.tools.get('fold_step').execute(
     { summary },
     { agent: { id: 's-keep', session: { id: 's-keep', deriveMessages: () => list } } },
   )

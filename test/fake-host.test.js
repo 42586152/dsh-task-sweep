@@ -109,13 +109,14 @@ function newDir() {
   return mkdtempSync(join(tmpdir(), 'task-sweep-'))
 }
 
-test('mounts, registers finish_task and writes a mounted line', () => {
+test('mounts, registers fold_step and writes a mounted line', () => {
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'observe' })
-  assert.ok(host.tools.has('finish_task'), 'finish_task is registered')
+  assert.ok(host.tools.has('fold_step'), 'fold_step is registered')
+  assert.equal(host.tools.has('finish_task'), false, 'the old tool name is no longer registered')
   assert.equal(typeof host.streamListener(), 'function', 'llm/stream listener is registered')
 
-  const definition = host.tools.get('finish_task')
+  const definition = host.tools.get('fold_step')
   assert.equal(definition.resident, true, 'resident: Deep PTC keeps the schema in every SDK')
   // summary is optional on purpose: an empty call is the pending query (P3).
   assert.equal(definition.parameters.required, undefined)
@@ -127,7 +128,7 @@ test('mounts, registers finish_task and writes a mounted line', () => {
   assert.match(definition.description, /OBSERVE/, 'observe says so in the tool description')
   assert.doesNotMatch(definition.description, /replaced by one summary line/,
     'observe must not promise a collapse that never happens')
-  const applyDefinition = mount({ logDir: newDir(), mode: 'apply' }).tools.get('finish_task')
+  const applyDefinition = mount({ logDir: newDir(), mode: 'apply' }).tools.get('fold_step')
   assert.match(applyDefinition.description, /no summary/, 'the query form is documented for the model')
 
   const lines = readJsonl(logFileFor(dir, 'log-plugin'))
@@ -136,11 +137,11 @@ test('mounts, registers finish_task and writes a mounted line', () => {
   assert.equal(mounted.mode, 'observe')
 })
 
-test('finish_task records a mark keyed by the call id alone', async () => {
+test('fold_step records a mark keyed by the call id alone', async () => {
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'observe' })
   const list = messages()
-  const reply = await host.tools.get('finish_task').execute(
+  const reply = await host.tools.get('fold_step').execute(
     { summary: '把记事本窗口拖到左边' },
     { agent: { id: 's-1', session: { id: 's-1', deriveMessages: () => list } } },
   )
@@ -161,7 +162,7 @@ test('observe mode leaves the request alone: next() runs, no adapter dispatch', 
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
   const list = messages()
-  await host.tools.get('finish_task').execute({ summary: 'item done' }, {
+  await host.tools.get('fold_step').execute({ summary: 'item done' }, {
     agent: { id: 's-1', session: { id: 's-1', deriveMessages: () => list } },
   })
 
@@ -198,7 +199,7 @@ test('sweep_report reads this session back out of what the plugin already wrote 
   assert.match(empty, /没有找到任何会话日志/, 'an empty store is a page, not a crash')
 
   const list = messages()
-  await host.tools.get('finish_task').execute({ summary: '把记事本窗口拖到左边' }, {
+  await host.tools.get('fold_step').execute({ summary: '把记事本窗口拖到左边' }, {
     agent: { id: 's-1', session: { id: 's-1', deriveMessages: () => list } },
   })
   const runtime = { adapterStream: () => 'STREAM' }
@@ -231,7 +232,7 @@ test('apply mode dispatches the rewritten request through adapterStream', async 
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
   const list = messages()
-  await host.tools.get('finish_task').execute({ summary: '把记事本窗口拖到左边' }, {
+  await host.tools.get('fold_step').execute({ summary: '把记事本窗口拖到左边' }, {
     agent: { id: 's-1', session: { id: 's-1', deriveMessages: () => list } },
   })
 
@@ -263,7 +264,7 @@ test('rollback: mounting again with observe restores the untouched request', asy
   const dir = newDir()
   const list = messages()
   const first = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
-  await first.tools.get('finish_task').execute({ summary: 'item' }, {
+  await first.tools.get('fold_step').execute({ summary: 'item' }, {
     agent: { id: 's-1', session: { id: 's-1', deriveMessages: () => list } },
   })
   const runtime = { adapterStream: () => 'STREAM' }
@@ -301,7 +302,7 @@ test('fail-open: malformed requests and a missing session still call next()', ()
   // a runtime without adapterStream must fall back rather than crash
   const list = messages()
   const applyHost = mount({ logDir: dir, mode: 'apply' })
-  return applyHost.tools.get('finish_task').execute({ summary: 'item' }, {
+  return applyHost.tools.get('fold_step').execute({ summary: 'item' }, {
     agent: { id: 's-9', session: { id: 's-9', deriveMessages: () => list } },
   }).then(() => {
     const degraded = applyHost.streamListener().call({}, { sessionId: 's-9', messages: list }, () => 'NEXT')
@@ -309,7 +310,7 @@ test('fail-open: malformed requests and a missing session still call next()', ()
   })
 })
 
-test('finish_task never claims results from before the last user message', async () => {
+test('fold_step never claims results from before the last user message', async () => {
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'observe' })
   const list = [
@@ -332,7 +333,7 @@ test('finish_task never claims results from before the last user message', async
       source: { kind: 'tool', callId: 'new1' }, content: [image(70000)],
     },
   ]
-  await host.tools.get('finish_task').execute({ summary: 'this item only' }, {
+  await host.tools.get('fold_step').execute({ summary: 'this item only' }, {
     agent: { id: 's-2', session: { id: 's-2', deriveMessages: () => list } },
   })
   const marks = readJsonl(marksFileFor(dir))
@@ -369,7 +370,7 @@ test('an injected user-role notice mid-item does not cut the item in half', asyn
       source: { kind: 'tool', callId: 'c2' }, content: [image(80000)],
     },
   ]
-  await host.tools.get('finish_task').execute({ summary: 'both shots belong to this item' }, {
+  await host.tools.get('fold_step').execute({ summary: 'both shots belong to this item' }, {
     agent: { id: 's-3', session: { id: 's-3', deriveMessages: () => list } },
   })
   const marks = readJsonl(marksFileFor(dir))
@@ -379,9 +380,9 @@ test('an injected user-role notice mid-item does not cut the item in half', asyn
 
 test('an unwritable log directory never breaks mounting or a request', async () => {
   const host = mount({ logDir: 'Z:/definitely-not-writable/task-sweep', mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
-  assert.ok(host.tools.has('finish_task'))
+  assert.ok(host.tools.has('fold_step'))
   const list = messages()
-  const reply = await host.tools.get('finish_task').execute({ summary: 'still works' }, {
+  const reply = await host.tools.get('fold_step').execute({ summary: 'still works' }, {
     agent: { id: 's-4', session: { id: 's-4', deriveMessages: () => list } },
   })
   assert.match(reply, /已完成：still works/)
@@ -400,7 +401,7 @@ test('a truncated last line in the marks file is skipped, not fatal', async () =
   const dir = newDir()
   const first = mount({ logDir: dir, mode: 'observe' })
   const list = messages()
-  await first.tools.get('finish_task').execute({ summary: 'round one' }, {
+  await first.tools.get('fold_step').execute({ summary: 'round one' }, {
     agent: { id: 's-5', session: { id: 's-5', deriveMessages: () => list } },
   })
   // simulate a crash: append a half-written line
@@ -417,7 +418,7 @@ test('a truncated last line in the marks file is skipped, not fatal', async () =
   assert.equal(nextCalled, 1)
 
   // and a new item can still be recorded on top of the damaged file
-  const reply = await second.tools.get('finish_task').execute({ summary: 'round two' }, {
+  const reply = await second.tools.get('fold_step').execute({ summary: 'round two' }, {
     agent: { id: 's-5', session: { id: 's-5', deriveMessages: () => list } },
   })
   assert.match(reply, /已完成：round two/)
@@ -431,7 +432,7 @@ test('a second mark keeps the first item swept (measured S1 regression)', async 
   const session = { id: 's-1', deriveMessages: () => list }
   const exec = { agent: { id: 's-1', session } }
 
-  await host.tools.get('finish_task').execute({ summary: 'item one' }, exec)
+  await host.tools.get('fold_step').execute({ summary: 'item one' }, exec)
 
   // a second item keeps accumulating results on the same message list
   list.push(
@@ -444,7 +445,7 @@ test('a second mark keeps the first item swept (measured S1 regression)', async 
       source: { kind: 'tool', callId: 'c2' }, content: [image(120000)],
     },
   )
-  await host.tools.get('finish_task').execute({ summary: 'item two' }, exec)
+  await host.tools.get('fold_step').execute({ summary: 'item two' }, exec)
 
   let captured = null
   host.streamListener().call({ adapterStream: (options) => { captured = options; return 'STREAM' } }, { sessionId: 's-1', messages: list }, () => 'NEXT')
@@ -468,7 +469,7 @@ test('a later mark never claims results produced before the previous boundary (S
     { id: 'r-1', role: 'tool', toolCallId: 'c1', isError: false, source: { kind: 'tool', callId: 'c1' }, content: [image(80000)] },
   ]
   const exec = { agent: { id: 's-6', session: { id: 's-6', deriveMessages: () => list } } }
-  await host.tools.get('finish_task').execute({ summary: 'item one' }, exec)
+  await host.tools.get('fold_step').execute({ summary: 'item one' }, exec)
   list.push(
     {
       id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
@@ -476,7 +477,7 @@ test('a later mark never claims results produced before the previous boundary (S
     },
     { id: 'r-2', role: 'tool', toolCallId: 'c2', isError: false, source: { kind: 'tool', callId: 'c2' }, content: [image(90000)] },
   )
-  await host.tools.get('finish_task').execute({ summary: 'item two' }, exec)
+  await host.tools.get('fold_step').execute({ summary: 'item two' }, exec)
   const marks = readJsonl(marksFileFor(dir))
   assert.equal(marks.length, 2)
   assert.equal(marks[1].resultKeys.length, 1, 'the second mark claims only its own result')
@@ -486,7 +487,7 @@ test('fail-open: a throwing adapterStream falls back to next() exactly once', as
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
   const list = messages()
-  await host.tools.get('finish_task').execute({ summary: 'item' }, {
+  await host.tools.get('fold_step').execute({ summary: 'item' }, {
     agent: { id: 's-7', session: { id: 's-7', deriveMessages: () => list } },
   })
   let nextCalled = 0
@@ -526,7 +527,7 @@ test('a PTC derived screenshot message is claimed and swept as this item', async
     },
   ]
   const exec = { agent: { id: 's-8', session: { id: 's-8', deriveMessages: () => list } } }
-  await host.tools.get('finish_task').execute({ summary: '看桌面' }, exec)
+  await host.tools.get('fold_step').execute({ summary: '看桌面' }, exec)
 
   const marks = readJsonl(marksFileFor(dir))
   assert.equal(marks.length, 1)
@@ -548,25 +549,25 @@ test('a PTC derived screenshot message is claimed and swept as this item', async
   assert.equal(list[3].content.length, 2, 'the input array was not mutated')
 })
 
-test('an empty finish_task call reports pending and records no mark (P3)', async () => {
+test('an empty fold_step call reports pending and records no mark (P3)', async () => {
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
   const list = messages()
   const exec = { agent: { id: 's-p', session: { id: 's-p', deriveMessages: () => list } } }
 
-  const first = await host.tools.get('finish_task').execute({}, exec)
+  const first = await host.tools.get('fold_step').execute({}, exec)
   assert.match(first, /待清/)
   assert.match(first, /1 张截图/)
   assert.match(first, /token/)
   assert.equal(readdirSync(dir).filter((name) => name.startsWith('marks-')).length, 0, 'a query writes no mark')
 
   // asking twice gives the same answer: a query never claims
-  const second = await host.tools.get('finish_task').execute({}, exec)
+  const second = await host.tools.get('fold_step').execute({}, exec)
   assert.match(second, /1 张截图/)
 
   // closing the item makes the next query empty
-  await host.tools.get('finish_task').execute({ summary: 'item' }, exec)
-  const third = await host.tools.get('finish_task').execute({}, exec)
+  await host.tools.get('fold_step').execute({ summary: 'item' }, exec)
+  const third = await host.tools.get('fold_step').execute({}, exec)
   assert.match(third, /还没有工具结果/)
 })
 
@@ -584,12 +585,12 @@ test('the runtime-context snapshot shows pending work, then disappears after a m
   host.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-c', messages: list }, () => 'NEXT')
   const shown = context.text({ agent: { session: { id: 's-c' } } })
   assert.match(shown, /没折/, 'the model is told there is unclosed work')
-  assert.match(shown, /finish_task/, 'and what to do about it')
+  assert.match(shown, /fold_step/, 'and what to do about it')
   // One fixed sentence: a snapshot that changed with every result would replace the
   // runtime context on almost every request.
   assert.equal(context.text({ agent: { session: { id: 's-c' } } }), shown)
 
-  await host.tools.get('finish_task').execute({ summary: '看桌面' }, {
+  await host.tools.get('fold_step').execute({ summary: '看桌面' }, {
     agent: { id: 's-c', session: { id: 's-c', deriveMessages: () => list } },
   })
   assert.equal(context.text({ agent: { session: { id: 's-c' } } }), '', 'a closed item leaves no pending text')
@@ -604,12 +605,12 @@ test('the prompt section is static and spells out the per-item rule (P5 + 0.3.4)
   // Static text is not cosmetic: a section that changed per request would re-send the
   // whole system prompt into the history on every turn.
   assert.equal(section.text, mount({ logDir: newDir(), mode: 'apply' }).section().text)
-  assert.match(section.text, /finish_task/)
+  assert.match(section.text, /fold_step/)
   assert.match(section.text, /Desktop and GUI work/, 'desktop/screenshot work is called out')
   assert.match(section.text, /no summary/, 'the query form is documented')
   assert.match(section.text, /the moment a verified step is complete/, 'fold immediately, at the verified step')
   assert.match(section.text, /Before writing your final answer/, 'self-check before the final answer')
-  assert.match(section.text, /finish_task\(\{ auto: true \}\)/, 'auto summary is static and documented')
+  assert.match(section.text, /fold_step\(\{ auto: true \}\)/, 'auto summary is static and documented')
   assert.equal(mount({ logDir: newDir(), mode: 'apply' }).section().text, section.text,
     'apply wording is untouched by the observe branch (0.2.6)')
 
@@ -622,10 +623,10 @@ test('the prompt section is static and spells out the per-item rule (P5 + 0.3.4)
   const list = messages()
   host.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-p5', messages: list }, () => 'NEXT')
   assert.equal(host.section().text, section.text, 'pending data never changes the section')
-  await host.tools.get('finish_task').execute({}, {
+  await host.tools.get('fold_step').execute({}, {
     agent: { id: 's-p5', session: { id: 's-p5', deriveMessages: () => list } },
   })
-  assert.equal(host.section().text, section.text, 'a finish_task query never changes the section')
+  assert.equal(host.section().text, section.text, 'a fold_step query never changes the section')
 })
 
 test('observe mode ships one line instead of the nine rules (0.2.6, plan task 8)', () => {
@@ -637,7 +638,7 @@ test('observe mode ships one line instead of the nine rules (0.2.6, plan task 8)
   // The whole point: one line of state, not a manual for a machine that is switched off.
   assert.ok(observeText.length < 300, 'observe section is a line, got ' + observeText.length + ' chars')
   assert.match(observeText, /observe/i)
-  assert.match(observeText, /finish_task/, 'the tool is resident, so name it')
+  assert.match(observeText, /fold_step/, 'the tool is resident, so name it')
   // What it must NOT contain: the folding rules, which observe never applies.
   assert.doesNotMatch(observeText, /ONE ITEM = ONE VERIFIED STEP/)
   assert.doesNotMatch(observeText, /Desktop and GUI work/)
@@ -712,7 +713,7 @@ test('0.3.4 phase 1: the tail hint only changes the last foldable result copy (i
     () => 'NEXT',
   )
   const contextText = withContext.contextProvider().text({ agent: { session: { id: 's-inject-ctx' } } })
-  assert.match(contextText, /finish_task/, 'the opt-in runtime reminder still speaks')
+  assert.match(contextText, /fold_step/, 'the opt-in runtime reminder still speaks')
   assert.ok(!contextText.includes('[dsh-task-sweep]'), 'the tail hint never enters the runtime context')
   assert.ok(!withContext.section().text.includes('[dsh-task-sweep]'))
 })
@@ -721,7 +722,7 @@ test('a mark records what it claims and what the sweep really removes', async ()
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'apply' }) // default keepRecentImages: 2
   const list = messages()
-  await host.tools.get('finish_task').execute({ summary: 'one' }, {
+  await host.tools.get('fold_step').execute({ summary: 'one' }, {
     agent: { id: 's-k', session: { id: 's-k', deriveMessages: () => list } },
   })
   const marks = readJsonl(marksFileFor(dir))
@@ -755,13 +756,13 @@ test('the receipt counts the older screenshot this item releases (0.1.10 account
     shot('c1'),
   ]
   const exec = { agent: { id: 's-q', session: { id: 's-q', deriveMessages: () => list } } }
-  await host.tools.get('finish_task').execute({ summary: 'one' }, exec)
+  await host.tools.get('fold_step').execute({ summary: 'one' }, exec)
 
   // Item two makes item one's screenshot the second-newest, so the sweep will now fold it.
   // The 0.1.9 preview looked at this mark's keys alone, reported 0, and the sweep then
   // removed one image: the receipt understated what it had just caused.
   list.push(call('c2'), shot('c2'))
-  const second = await host.tools.get('finish_task').execute({ summary: 'two' }, exec)
+  const second = await host.tools.get('fold_step').execute({ summary: 'two' }, exec)
   assert.match(second, /预计折掉 1 条结果（1 张截图/, 'the receipt already counts the released screenshot')
 
   const markLine = readJsonl(logFileFor(dir, 'log-s-q')).filter((line) => line.kind === 'mark').at(-1)
@@ -786,7 +787,7 @@ test('the reminder threshold is configurable (remindMinResults / remindMinBytes)
   // the 180 KB screenshot is above this bar, so the sentence appears
   const early = mount({ logDir: newDir(), mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, remindMinBytes: 100000 })
   early.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-t2', messages: list }, () => 'NEXT')
-  assert.match(early.contextProvider().text({ agent: { session: { id: 's-t2' } } }), /finish_task/)
+  assert.match(early.contextProvider().text({ agent: { session: { id: 's-t2' } } }), /fold_step/)
 })
 test('the reminder fires for small results that a sweep would not touch (measured probe)', async () => {
   const dir = newDir()
@@ -807,10 +808,10 @@ test('the reminder fires for small results that a sweep would not touch (measure
   host.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-sm', messages: list }, () => 'NEXT')
   // 0.1.17 (C15): 600 B of small results now clears smallBatchBytes, so the pile IS foldable and
   // the reminder may honestly quote a saving -- before this they were locked in place forever.
-  assert.match(host.contextProvider().text({ agent: { session: { id: 's-sm' } } }), /finish_task/,
+  assert.match(host.contextProvider().text({ agent: { session: { id: 's-sm' } } }), /fold_step/,
     'the reminder still counts unclosed results, small or not')
 
-  const reply = await host.tools.get('finish_task').execute({}, {
+  const reply = await host.tools.get('fold_step').execute({}, {
     agent: { id: 's-sm', session: { id: 's-sm', deriveMessages: () => list } },
   })
   assert.match(reply, /3 条结果/)
@@ -836,7 +837,7 @@ test('one result below the batch floor is neither folded nor nagged about (0.1.1
   assert.equal(returned, 'NEXT', 'nothing worth a fold, so nothing to nag about')
   assert.equal(captured, null)
 
-  const reply = await host.tools.get('finish_task').execute({}, {
+  const reply = await host.tools.get('fold_step').execute({}, {
     agent: { id: 's-one', session: { id: 's-one', deriveMessages: () => list } },
   })
   assert.match(reply, /1 条结果/)
@@ -846,7 +847,7 @@ test('one result below the batch floor is neither folded nor nagged about (0.1.1
 test('62. the fold spills the originals to disk and the receipt points at them', async () => {
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'apply' })
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const live = messages()
   const receipt = await tool.execute(
     { summary: 'item with screenshots' },
@@ -866,7 +867,7 @@ test('62. the fold spills the originals to disk and the receipt points at them',
 test('65. spill writes the folded result, not a neighbour shifted by a dropped message', async () => {
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'apply' })
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const live = messages()
   const exec = (summary) => tool.execute(
     { summary },
@@ -876,7 +877,7 @@ test('65. spill writes the folded result, not a neighbour shifted by a dropped m
   const receipt1 = await exec('flat item')
   live.push({
     id: 'a-sx1', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
-    content: [{ type: 'tool-call', id: 'c-sx1', name: 'finish_task', arguments: {} }],
+    content: [{ type: 'tool-call', id: 'c-sx1', name: 'fold_step', arguments: {} }],
   })
   live.push({
     id: 'r-sx1', role: 'tool', toolCallId: 'c-sx1', isError: false, source: { kind: 'tool', callId: 'c-sx1' },
@@ -904,7 +905,7 @@ test('63. an unwritable spill folder never breaks the fold', async () => {
   // A FILE where the spill folder belongs: mkdirSync fails, so the write must fail open.
   writeFileSync(join(dir, 'spill'), 'not a folder', 'utf8')
   const host = mount({ logDir: dir, mode: 'apply' })
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const live = messages()
   const receipt = await tool.execute(
     { summary: 'item without spill' },
@@ -918,7 +919,7 @@ test('63. an unwritable spill folder never breaks the fold', async () => {
 test('64. spill keeps only the newest files', async () => {
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'apply', spillKeepFiles: 2 })
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const live = messages()
   for (let round = 0; round < 3; round += 1) {
     live.push({
@@ -943,7 +944,7 @@ test('a string argument is treated as the summary, with a loud warning (measured
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
   const list = messages()
-  const reply = await host.tools.get('finish_task').execute('把窗口拖到左边', {
+  const reply = await host.tools.get('fold_step').execute('把窗口拖到左边', {
     agent: { id: 's-str', session: { id: 's-str', deriveMessages: () => list } },
   })
   assert.match(reply, /已完成：把窗口拖到左边/)
@@ -967,16 +968,16 @@ test('work behind the latest user message is reported; includePrevious needs a b
   ]
   const exec = { agent: { id: 's-acr', session: { id: 's-acr', deriveMessages: () => list } } }
 
-  const plain = await host.tools.get('finish_task').execute({ summary: 'report' }, exec)
+  const plain = await host.tools.get('fold_step').execute({ summary: 'report' }, exec)
   assert.match(plain, /本项 1 条结果/, 'only the result after the new user message is claimable')
 
-  const hint = await host.tools.get('finish_task').execute({}, exec)
+  const hint = await host.tools.get('fold_step').execute({}, exec)
   assert.match(hint, /最近一条用户消息之前/, 'the unreachable work is named, not silently dropped')
   assert.match(hint, /锚点/, 'and the reason it cannot be reached is explained')
 
   // No mark was made before the user spoke, so this older screenshot cannot be
   // attributed to this item: crossing would let the new summary impersonate it.
-  const replied = await host.tools.get('finish_task').execute({ summary: 'long task', includePrevious: true }, exec)
+  const replied = await host.tools.get('fold_step').execute({ summary: 'long task', includePrevious: true }, exec)
   assert.match(replied, /已完成：long task/)
   const marks = readJsonl(marksFileFor(dir))
   assert.equal(marks[marks.length - 1].images, 0, 'without an anchor the older screenshot is NOT claimed')
@@ -987,7 +988,7 @@ test('the reminder teaches the object form and adds a size bucket past 1 MB', ()
   const smallList = messages() // one 180 KB screenshot
   small.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-mb1', messages: smallList }, () => 'NEXT')
   const smallText = small.contextProvider().text({ agent: { session: { id: 's-mb1' } } })
-  assert.match(smallText, /finish_task\(\{ summary:/)
+  assert.match(smallText, /fold_step\(\{ summary:/)
   assert.equal(smallText.includes('MB'), false, 'below 1 MB the text stays quiet about size')
 
   const big = mount({ logDir: newDir(), mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
@@ -1048,7 +1049,7 @@ test('the receipt says what was folded and that a re-read is the way back (A11)'
     { id: 'r-1', role: 'tool', toolCallId: 'c1', source: { kind: 'tool', callId: 'c1' }, content: [image(180000)] },
     { id: 'r-2', role: 'tool', toolCallId: 'c2', source: { kind: 'tool', callId: 'c2' }, content: [textBlock('x'.repeat(9000))] },
   ]
-  const reply = await host.tools.get('finish_task').execute({ summary: '看桌面并读文件' }, {
+  const reply = await host.tools.get('fold_step').execute({ summary: '看桌面并读文件' }, {
     agent: { id: 's-a11', session: { id: 's-a11', deriveMessages: () => list } },
   })
   assert.match(reply, /已完成：看桌面并读文件/)
@@ -1061,7 +1062,7 @@ test('the compaction request is never rewritten (G1)', async () => {
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
   const list = messages()
-  await host.tools.get('finish_task').execute({ summary: 'item' }, {
+  await host.tools.get('fold_step').execute({ summary: 'item' }, {
     agent: { id: 's-cp', session: { id: 's-cp', deriveMessages: () => list } },
   })
   let adapterCalls = 0
@@ -1088,7 +1089,7 @@ test('the receipt admits when the per-mark cap left older results behind (S4)', 
     { id: 'r-1', role: 'tool', toolCallId: 'c1', source: { kind: 'tool', callId: 'c1' }, content: [image(90000)] },
     { id: 'r-2', role: 'tool', toolCallId: 'c2', source: { kind: 'tool', callId: 'c2' }, content: [image(90000)] },
   ]
-  const reply = await host.tools.get('finish_task').execute({ summary: 'two shots' }, {
+  const reply = await host.tools.get('fold_step').execute({ summary: 'two shots' }, {
     agent: { id: 's-cap', session: { id: 's-cap', deriveMessages: () => list } },
   })
   assert.match(reply, /超过单次上限/, 'a silent trim would look like everything was closed')
@@ -1112,7 +1113,7 @@ test('0.1.11: the nudge rides the newest tool result, even before any mark exist
   assert.equal(captured.messages[2].role, 'tool')
   assert.equal(tail.length, 3, 'one extra text block on the newest result')
   assert.match(tail[2].text, /1 条\//)
-  assert.match(tail[2].text, /finish_task/)
+  assert.match(tail[2].text, /fold_step/)
   assert.equal(list[2].content.length, 2, 'input not mutated')
 
   // observe mode is a dry run: no rewrite, no hint
@@ -1131,7 +1132,7 @@ test('0.1.11: after an item is folded the hint is gone and the result is the one
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, remindMinResults: 1, remindMinBytes: 2048 })
   const list = messages()
-  await host.tools.get('finish_task').execute({ summary: '截了屏并确认' }, {
+  await host.tools.get('fold_step').execute({ summary: '截了屏并确认' }, {
     agent: { id: 's-2', session: { id: 's-2', deriveMessages: () => list } },
   })
   let captured = null
@@ -1156,7 +1157,7 @@ test('0.1.12: a later mark claims the step produced before a mid-item user inter
     mk('a-1', 'c1'), res('c1', 'x'.repeat(2000)),
   ]
   const host = mount({ logDir: newDir(), mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const ctx = { agent: { id: 's-cross', session: { id: 's-cross', deriveMessages: () => list } } }
   await tool.execute({ summary: '第一步' }, ctx)                      // mark1 anchors at c1
   list.push(mk('a-2', 'c2'), res('c2', 'y'.repeat(2000)))             // produced before the interjection
@@ -1183,7 +1184,7 @@ test('0.1.12: with crossUserMessages off the interrupted step stays stranded', a
     mk('a-1', 'c1'), res('c1', 'x'.repeat(2000)),
   ]
   const host = mount({ logDir: newDir(), mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, crossUserMessages: false })
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const ctx = { agent: { id: 's-strict', session: { id: 's-strict', deriveMessages: () => list } } }
   await tool.execute({ summary: '第一步' }, ctx)
   list.push(mk('a-2', 'c2'), res('c2', 'y'.repeat(2000)))
@@ -1212,7 +1213,7 @@ test('0.1.13: a request no mark can match must still carry the tail hint', async
   const list = messages()
   const ctx = { agent: { id: 's-nokey', session: { id: 's-nokey', deriveMessages: () => list } } }
   // keep:true records a boundary but is never swept -> nothing can match on the next request
-  await host.tools.get('finish_task').execute({ summary: '留个锚点', keep: true }, ctx)
+  await host.tools.get('fold_step').execute({ summary: '留个锚点', keep: true }, ctx)
   list.push({ id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
     content: [{ type: 'tool-call', id: 'c2', name: 'run_code', arguments: {} }] })
   list.push({ id: 'r-2', role: 'tool', toolCallId: 'c2', isError: false,
@@ -1227,7 +1228,7 @@ test('0.1.13: a request no mark can match must still carry the tail hint', async
   assert.equal(returned, 'STREAM', 'before 0.1.13 this returned NEXT and the nudge never left')
   assert.ok(captured, 'the hinted request was dispatched')
   const tailText = captured.messages[captured.messages.length - 1].content.slice(-1)[0].text
-  assert.match(tailText, /^\[dsh-task-sweep\] 先 finish_task 收尾：1 条\//)
+  assert.match(tailText, /^\[dsh-task-sweep\] 先 fold_step 收尾：1 条\//)
 
   const lines = readJsonl(logFileFor(dir, 'log-s'))
   assert.ok(lines.some((l) => l.kind === 'skip' && l.reason === 'no-key-match'), 'the skip is still recorded')
@@ -1247,7 +1248,7 @@ test('50. the runtime-context reminder is opt-in: the default registers no secti
 test('51. a compaction that destroys the boundary still produces the nudge', async () => {
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'apply' })
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const live = messages()
   await tool.execute(
     { summary: 'an item from before the compaction' },
@@ -1280,13 +1281,13 @@ test('51. a compaction that destroys the boundary still produces the nudge', asy
   )
   assert.equal(returned, 'STREAM', 'the nudge goes out instead of staying silent')
   const last = captured.messages[captured.messages.length - 1]
-  assert.match(JSON.stringify(last.content), /finish_task/, 'the hint still rides the newest result')
+  assert.match(JSON.stringify(last.content), /fold_step/, 'the hint still rides the newest result')
 })
 
 test('59. the runtime-context snapshot at the tail does not hide the re-anchor nudge', async () => {
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'apply' })
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const live = messages()
   await tool.execute(
     { summary: 'an item from before the restart' },
@@ -1338,7 +1339,7 @@ test('59. the runtime-context snapshot at the tail does not hide the re-anchor n
 test('52. folding does not count its own receipt as pending work', async () => {
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'apply' })
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const live = messages()
   const receipt = await tool.execute(
     { summary: 'item one' },
@@ -1352,7 +1353,7 @@ test('52. folding does not count its own receipt as pending work', async () => {
     id: 'a-2',
     role: 'assistant',
     source: { kind: 'model', provider: 'fake', model: 'm' },
-    content: [{ type: 'tool-call', id: 'c2', name: 'finish_task', arguments: {} }],
+    content: [{ type: 'tool-call', id: 'c2', name: 'fold_step', arguments: {} }],
   })
   live.push({
     id: 'r-2',
@@ -1376,7 +1377,7 @@ test('52. folding does not count its own receipt as pending work', async () => {
 
 test('55. a PTC-shaped fold receipt does not trigger another nudge', async () => {
   const host = mount({ logDir: newDir(), mode: 'apply' })
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const live = messages()
   const receipt = await tool.execute(
     { summary: 'nested item' },
@@ -1388,7 +1389,7 @@ test('55. a PTC-shaped fold receipt does not trigger another nudge', async () =>
   })
   live.push({
     id: 'r-n', role: 'tool', toolCallId: 'c-n', isError: false, source: { kind: 'tool', callId: 'c-n' },
-    content: [textBlock(JSON.stringify({ name: 'finish_task', content: receipt }))],
+    content: [textBlock(JSON.stringify({ name: 'fold_step', content: receipt }))],
   })
   let captured = null
   const returned = host.streamListener().call(
@@ -1402,7 +1403,7 @@ test('55. a PTC-shaped fold receipt does not trigger another nudge', async () =>
 
 test('61. an earlier flat receipt cannot shift the index of the one being discounted', async () => {
   const host = mount({ logDir: newDir(), mode: 'apply' })
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const live = messages()
   const exec = (summary) => tool.execute(
     { summary },
@@ -1413,7 +1414,7 @@ test('61. an earlier flat receipt cannot shift the index of the one being discou
   const receipt1 = await exec('first item')
   live.push({
     id: 'a-i1', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
-    content: [{ type: 'tool-call', id: 'c-i1', name: 'finish_task', arguments: {} }],
+    content: [{ type: 'tool-call', id: 'c-i1', name: 'fold_step', arguments: {} }],
   })
   live.push({
     id: 'r-i1', role: 'tool', toolCallId: 'c-i1', isError: false, source: { kind: 'tool', callId: 'c-i1' },
@@ -1446,7 +1447,7 @@ test('61. an earlier flat receipt cannot shift the index of the one being discou
 
 test('60. the receipt is discounted on EVERY later request, not just the next one', async () => {
   const host = mount({ logDir: newDir(), mode: 'apply' })
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const live = messages()
   const receipt = await tool.execute(
     { summary: 'lingering receipt' },
@@ -1458,7 +1459,7 @@ test('60. the receipt is discounted on EVERY later request, not just the next on
   })
   live.push({
     id: 'r-l', role: 'tool', toolCallId: 'c-l', isError: false, source: { kind: 'tool', callId: 'c-l' },
-    content: [textBlock(JSON.stringify({ name: 'finish_task', content: receipt }))],
+    content: [textBlock(JSON.stringify({ name: 'fold_step', content: receipt }))],
   })
   // The receipt is a tool result that STAYS in the request until it is folded. Measured in the
   // replay harness: a one-shot discount made the second request count it again ("2 条/543B").
@@ -1478,7 +1479,7 @@ test('56. real output travelling with the receipt still gets the nudge', async (
   // keepRecentResults 0: the point here is that the receipt is discounted, not that the result
   // is still inside the keep window.
   const host = mount({ logDir: newDir(), mode: 'apply', keepRecentResults: 0 })
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const live = messages()
   const receipt = await tool.execute(
     { summary: 'item with output' },
@@ -1490,7 +1491,7 @@ test('56. real output travelling with the receipt still gets the nudge', async (
   })
   live.push({
     id: 'r-o', role: 'tool', toolCallId: 'c-o', isError: false, source: { kind: 'tool', callId: 'c-o' },
-    content: [textBlock(JSON.stringify({ name: 'finish_task', content: receipt }) + '\n' + 'z'.repeat(4000))],
+    content: [textBlock(JSON.stringify({ name: 'fold_step', content: receipt }) + '\n' + 'z'.repeat(4000))],
   })
   let captured = null
   const returned = host.streamListener().call(
@@ -1504,7 +1505,7 @@ test('56. real output travelling with the receipt still gets the nudge', async (
 
 test('57. output next to the receipt that would fold to nothing does not nag', async () => {
   const host = mount({ logDir: newDir(), mode: 'apply' })
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const live = messages()
   const receipt = await tool.execute(
     { summary: 'tiny leftover' },
@@ -1518,7 +1519,7 @@ test('57. output next to the receipt that would fold to nothing does not nag', a
   // is what produced the 62% empty folds measured in a real window.
   live.push({
     id: 'r-t', role: 'tool', toolCallId: 'c-t', isError: false, source: { kind: 'tool', callId: 'c-t' },
-    content: [textBlock(JSON.stringify({ name: 'finish_task', content: receipt }) + '\n' + 'z'.repeat(100))],
+    content: [textBlock(JSON.stringify({ name: 'fold_step', content: receipt }) + '\n' + 'z'.repeat(100))],
   })
   let captured = null
   const returned = host.streamListener().call(
@@ -1532,7 +1533,7 @@ test('57. output next to the receipt that would fold to nothing does not nag', a
 
 test('58. a receipt carrying JSON-escaped characters is still recognised', async () => {
   const host = mount({ logDir: newDir(), mode: 'apply' })
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const live = messages()
   // A summary with a quote and a backslash makes the raw text differ from its JSON form,
   // which is the only form the PTC dispatch actually carries.
@@ -1547,7 +1548,7 @@ test('58. a receipt carrying JSON-escaped characters is still recognised', async
   })
   live.push({
     id: 'r-e', role: 'tool', toolCallId: 'c-e', isError: false, source: { kind: 'tool', callId: 'c-e' },
-    content: [textBlock(JSON.stringify({ name: 'finish_task', content: receipt }))],
+    content: [textBlock(JSON.stringify({ name: 'fold_step', content: receipt }))],
   })
   let captured = null
   const returned = host.streamListener().call(
@@ -1613,7 +1614,7 @@ test('60. every request logs a dispatch record with the size it actually sent (0
     { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
     call('c1'), shot('c1'), call('c2'), shot('c2'),
   ]
-  await host.tools.get('finish_task').execute({ summary: 'done' }, {
+  await host.tools.get('fold_step').execute({ summary: 'done' }, {
     agent: { id: 's-d', session: { id: 's-d', deriveMessages: () => list } },
   })
   const listener = host.streamListener()
@@ -1743,7 +1744,7 @@ test('66. a failed result is not pending work, and the query names the real reas
   only.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-err', messages: onlyList }, () => 'NEXT')
   assert.equal(only.contextProvider().text({ agent: { session: { id: 's-err' } } }), '',
     'no reminder for work that cannot be folded')
-  const query = await only.tools.get('finish_task').execute({},
+  const query = await only.tools.get('fold_step').execute({},
     { agent: { id: 's-err', session: { id: 's-err', deriveMessages: () => onlyList } } })
   assert.match(query, /失败/, 'the real reason is named: ' + query)
   assert.ok(!/低于清理门槛/.test(query), 'the wrong reason is gone: ' + query)
@@ -1762,7 +1763,7 @@ test('66. a failed result is not pending work, and the query names the real reas
     { sessionId: 's-mix', messages: list }, () => 'NEXT')
   const tail = captured.messages[captured.messages.length - 1].content
   const tailText = tail[tail.length - 1].text
-  assert.match(tailText, /^\[dsh-task-sweep\] 先 finish_task 收尾：1 条\//, 'one foldable result, not two: ' + tailText)
+  assert.match(tailText, /^\[dsh-task-sweep\] 先 fold_step 收尾：1 条\//, 'one foldable result, not two: ' + tailText)
 })
 
 
@@ -1791,7 +1792,7 @@ const windowWithFailure = (okText, errText) => [
   { id: 'r-2', role: 'tool', toolCallId: 'c2', isError: true, source: { kind: 'tool', callId: 'c2' }, content: [textBlock(errText)] },
 ]
 
-const finish = (host, sid, list, args = {}) => host.tools.get('finish_task').execute(args, {
+const finish = (host, sid, list, args = {}) => host.tools.get('fold_step').execute(args, {
   agent: { id: sid, session: { id: sid, deriveMessages: () => list } },
 })
 
@@ -1929,7 +1930,7 @@ test('72. a snoozed turn is spent by a request that could have nudged, not by a 
 })
 
 
-/* 0.2.7 (plan task 9): historical run_code bodies, through the real llm/stream + finish_task path. */
+/* 0.2.7 (plan task 9): historical run_code bodies, through the real llm/stream + fold_step path. */
 
 const argsMessages = () => [
   { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
@@ -1953,7 +1954,7 @@ test('0.2.7 h: the fold blanks the finished item\'s program body and keeps the c
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
   const live = argsMessages()
-  const receipt = await host.tools.get('finish_task').execute(
+  const receipt = await host.tools.get('fold_step').execute(
     { summary: '把测试跑完' },
     { agent: { id: 's-args', session: { id: 's-args', deriveMessages: () => live } } },
   )
@@ -1999,7 +2000,7 @@ test('0.2.7 i: observe mode reports the program body but changes no request', as
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
   const live = argsMessages()
-  await host.tools.get('finish_task').execute(
+  await host.tools.get('fold_step').execute(
     { summary: '只统计' },
     { agent: { id: 's-obs-args', session: { id: 's-obs-args', deriveMessages: () => live } } },
   )
@@ -2020,7 +2021,7 @@ test('0.2.7 j: foldToolArgs:false keeps every body, and the request is not rewri
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, foldToolArgs: false })
   const live = argsMessages()
-  await host.tools.get('finish_task').execute(
+  await host.tools.get('fold_step').execute(
     { summary: '不折参数' },
     { agent: { id: 's-off', session: { id: 's-off', deriveMessages: () => live } } },
   )
@@ -2036,10 +2037,10 @@ test('0.2.7 j: foldToolArgs:false keeps every body, and the request is not rewri
   assert.equal(dispatch.args, 0)
 })
 
-test('0.3.3 P0-1: withoutOwnReceipts drops a warning-prefixed finish_task receipt', () => {
+test('0.3.3 P0-1: withoutOwnReceipts drops a warning-prefixed fold_step receipt', () => {
   const rt = createRuntime({ logger: { warn() {} } }, { logDir: newDir(), spill: false })
   const list = [
-    { role: 'assistant', content: [{ type: 'tool-call', id: 'f1', name: 'finish_task', arguments: '{}' }] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'f1', name: 'fold_step', arguments: '{}' }] },
     { role: 'tool', toolCallId: 'f1', content: '⚠️ 已完成：测试（本项 1 条结果）' },
   ]
   assert.equal(rt.withoutOwnReceipts(list).messages.length, 1, 'only the assistant call remains')
@@ -2050,22 +2051,31 @@ test('0.3.3 P0-1: withoutOwnReceipts drops a warning-prefixed finish_task receip
   assert.equal(rt.withoutOwnReceipts(ordinary).messages.length, 2, 'ordinary output is not filtered by text')
 })
 
+test('0.3.5: legacy finish_task receipts are still filtered after the rename', () => {
+  const rt = createRuntime({ logger: { warn() {} } }, { logDir: newDir(), spill: false })
+  const legacy = [
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'old1', name: 'finish_task', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'old1', content: '已完成：旧会话的回执（本项 1 条结果）' },
+  ]
+  assert.equal(rt.withoutOwnReceipts(legacy).messages.length, 1, 'the pre-rename receipt is dropped')
+})
+
 test('0.3.3 P0-1: a warning-prefixed receipt is not pending work on the next call', async () => {
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
   const list = messages()
   const exec = { agent: { id: 's-warn', session: { id: 's-warn', deriveMessages: () => list } } }
-  const first = await host.tools.get('finish_task').execute('第一项', exec)
+  const first = await host.tools.get('fold_step').execute('第一项', exec)
   assert.match(first, /^⚠️ /)
   list.push({
     id: 'a-warn', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
-    content: [{ type: 'tool-call', id: 'c-warn', name: 'finish_task', arguments: {} }],
+    content: [{ type: 'tool-call', id: 'c-warn', name: 'fold_step', arguments: {} }],
   })
   list.push({
     id: 'r-warn', role: 'tool', toolCallId: 'c-warn', isError: false, source: { kind: 'tool', callId: 'c-warn' },
     content: [textBlock(first)],
   })
-  const query = await host.tools.get('finish_task').execute({}, exec)
+  const query = await host.tools.get('fold_step').execute({}, exec)
   assert.doesNotMatch(query, /本项已有 1 条结果/)
   assert.match(query, /这一项还没有工具结果，或者都已收尾/)
 })
@@ -2111,7 +2121,7 @@ test('0.3.3 P0-3: includePrevious counts results before the latest user message 
   assert.doesNotMatch(second, /其中 2 条在此前用户消息之前/)
 })
 
-test('0.3.3 P0-5: one finish_task remembers its receipt exactly once', async () => {
+test('0.3.3 P0-5: one fold_step remembers its receipt exactly once', async () => {
   const dir = newDir()
   const tools = new Map()
   const ctx = {
@@ -2125,7 +2135,7 @@ test('0.3.3 P0-5: one finish_task remembers its receipt exactly once', async () 
   const rt = createRuntime(ctx, { logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0, spill: false })
   registerFinishTask(ctx, rt)
   const list = messages()
-  const reply = await tools.get('finish_task').execute({ summary: 'one' }, {
+  const reply = await tools.get('fold_step').execute({ summary: 'one' }, {
     agent: { session: { id: 's-one', deriveMessages: () => list } },
   })
   assert.match(reply, /已完成：one/)
@@ -2165,21 +2175,21 @@ const runCodeMessages = (description, callId = 'c1', name = 'run_code', args) =>
   },
 ]
 
-test('0.3.4 phase 2: finish_task schema exposes auto and keeps the query semantics', async () => {
+test('0.3.4 phase 2: fold_step schema exposes auto and keeps the query semantics', async () => {
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
-  const definition = host.tools.get('finish_task')
+  const definition = host.tools.get('fold_step')
   assert.equal(definition.parameters.properties.auto.type, 'boolean')
   assert.equal(definition.parameters.additionalProperties, false)
   assert.match(definition.description, /auto:true/)
-  const applyDefinition = mount({ logDir: newDir(), mode: 'apply' }).tools.get('finish_task')
+  const applyDefinition = mount({ logDir: newDir(), mode: 'apply' }).tools.get('fold_step')
   assert.match(applyDefinition.description, /auto:true/)
 
   const list = messages()
   const exec = { agent: { id: 's-auto-q', session: { id: 's-auto-q', deriveMessages: () => list } } }
-  const empty = await host.tools.get('finish_task').execute({}, exec)
+  const empty = await host.tools.get('fold_step').execute({}, exec)
   assert.match(empty, /待清/)
-  const off = await host.tools.get('finish_task').execute({ auto: false }, exec)
+  const off = await host.tools.get('fold_step').execute({ auto: false }, exec)
   assert.match(off, /待清/)
   assert.equal(readdirSync(dir).filter((name) => name.startsWith('marks-')).length, 0,
     'a query and auto:false write no mark')
@@ -2191,7 +2201,7 @@ test('0.3.4 phase 2: auto uses the newest claimed run_code description in mark, 
   const list = runCodeMessages('  跑通  登录\n测试  ')
   const sid = 's-auto-desc'
   const exec = { agent: { id: sid, session: { id: sid, deriveMessages: () => list } } }
-  const receipt = await host.tools.get('finish_task').execute({ auto: true }, exec)
+  const receipt = await host.tools.get('fold_step').execute({ auto: true }, exec)
   assert.match(receipt, /^已完成：跑通 登录 测试/, 'the receipt carries the compressed description')
   const match = receipt.match(/；原文：(.+?)）$/)
   assert.ok(match, 'the receipt still carries the spill locator: ' + receipt)
@@ -2215,7 +2225,7 @@ test('0.3.4 phase 2: auto uses the newest claimed run_code description in mark, 
 
 test('0.3.4 phase 2: auto picks the newest claimed call and falls back when it is not usable', async () => {
   const host = mount({ logDir: newDir(), mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
-  const run = (sid, list) => host.tools.get('finish_task').execute({ auto: true }, {
+  const run = (sid, list) => host.tools.get('fold_step').execute({ auto: true }, {
     agent: { id: sid, session: { id: sid, deriveMessages: () => list } },
   })
   const twoCalls = [
@@ -2249,7 +2259,7 @@ test('0.3.4 phase 2: auto clamps a long emoji description without a lone surroga
   const host = mount({ logDir: dir, mode: 'observe', keepRecentImages: 0, keepRecentResults: 0 })
   const list = runCodeMessages('😀'.repeat(200) + 'x')
   const sid = 's-auto-emoji'
-  const reply = await host.tools.get('finish_task').execute({ auto: true }, {
+  const reply = await host.tools.get('fold_step').execute({ auto: true }, {
     agent: { id: sid, session: { id: sid, deriveMessages: () => list } },
   })
   assert.match(reply, /^已完成：😀/)
@@ -2264,7 +2274,7 @@ test('0.3.4 phase 2: an explicit summary, text or string argument wins over auto
   const list = runCodeMessages('自动描述')
   const sid = 's-auto-explicit'
   const exec = { agent: { id: sid, session: { id: sid, deriveMessages: () => list } } }
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const first = await tool.execute({ auto: true, summary: '显式摘要' }, exec)
   assert.match(first, /^已完成：显式摘要/)
   const firstMark = readJsonl(marksFileFor(dir)).filter((line) => line.sessionId === sid).at(-1)
@@ -2285,7 +2295,7 @@ test('0.3.4 phase 2: auto combines with keep and includePrevious without losing 
   const sid = 's-auto-combo'
   const list = runCodeMessages('组合步骤')
   const exec = { agent: { id: sid, session: { id: sid, deriveMessages: () => list } } }
-  const tool = host.tools.get('finish_task')
+  const tool = host.tools.get('fold_step')
   const kept = await tool.execute({ auto: true, keep: true }, exec)
   assert.match(kept, /^已完成：组合步骤/)
   assert.match(kept, /keep:true/)
@@ -2308,19 +2318,19 @@ test('0.3.4 phase 2: an auto receipt is discounted and never becomes pending wor
   const list = runCodeMessages('自动收尾的步骤')
   const sid = 's-auto-receipt'
   const exec = { agent: { id: sid, session: { id: sid, deriveMessages: () => list } } }
-  const receipt = await host.tools.get('finish_task').execute({ auto: true }, exec)
+  const receipt = await host.tools.get('fold_step').execute({ auto: true }, exec)
   assert.match(receipt, /^已完成：自动收尾的步骤/)
-  const noMore = await host.tools.get('finish_task').execute({ auto: true }, exec)
+  const noMore = await host.tools.get('fold_step').execute({ auto: true }, exec)
   assert.match(noMore, /^已完成：自动收尾（本项没有新的工具结果）/)
   list.push({
     id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' },
-    content: [{ type: 'tool-call', id: 'c2', name: 'finish_task', arguments: { auto: true } }],
+    content: [{ type: 'tool-call', id: 'c2', name: 'fold_step', arguments: { auto: true } }],
   })
   list.push({
     id: 'r-2', role: 'tool', toolCallId: 'c2', isError: false, source: { kind: 'tool', callId: 'c2' },
     content: [textBlock(receipt)],
   })
-  const query = await host.tools.get('finish_task').execute({}, exec)
+  const query = await host.tools.get('fold_step').execute({}, exec)
   assert.doesNotMatch(query, /本项已有 1 条结果/)
   assert.match(query, /这一项还没有工具结果，或者都已收尾/)
 })
@@ -2331,9 +2341,9 @@ test('0.3.4 phase 2: auto on a lost boundary still resets with the deterministic
   const sid = 's-auto-lost'
   const list = runCodeMessages('旧项')
   const exec = { agent: { id: sid, session: { id: sid, deriveMessages: () => list } } }
-  await host.tools.get('finish_task').execute({ summary: '压缩前' }, exec)
+  await host.tools.get('fold_step').execute({ summary: '压缩前' }, exec)
   const rebuilt = runCodeMessages('新描述', 'c9')
-  const reply = await host.tools.get('finish_task').execute({ auto: true }, {
+  const reply = await host.tools.get('fold_step').execute({ auto: true }, {
     agent: { id: sid, session: { id: sid, deriveMessages: () => rebuilt } },
   })
   assert.match(reply, /^已完成：自动收尾（上一项的边界已随历史重建消失/)

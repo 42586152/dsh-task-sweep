@@ -424,13 +424,13 @@ test('24. image tokens come from pixels, not from the PNG size', () => {
 test('25. the reminder is short, and the done-criterion lives in the static section', () => {
   const rich = reminderText({ results: 12, saveTokens: 8600 })
   assert.match(rich, /本项有结果没折/)
-  assert.match(rich, /先 finish_task\(/)
+  assert.match(rich, /先 fold_step\(/)
   assert.match(rich, /1 万级 token/)
   assert.ok(!/\d+ 条结果/.test(rich), 'no exact count: it would change on every result')
   assert.ok(!rich.includes('判据'), 'the criterion belongs to the static section, not to a per-request line')
 
   const idle = reminderText({ results: 3, saveTokens: 0 })
-  assert.equal(idle, '本项有结果没收尾；做完了就 finish_task({ summary: "…" })。')
+  assert.equal(idle, '本项有结果没收尾；做完了就 fold_step({ summary: "…" })。')
   assert.ok(idle.length <= 48, 'nothing to save -> as short as it can be: ' + idle.length + ' chars')
   assert.ok(!idle.includes('几条'), 'not even a count: the line must be constant')
 })
@@ -617,18 +617,18 @@ test('39. pendingHint (0.3.4): a tagged one-line nudge with the pending count, s
   // still goes out, and it must not invent a saving figure it cannot compute.
   // 0.1.22: the pending count and size are back; only the saving figure stays opt-in.
   const unknown = pendingHint({ results: 3, bytes: 4000, saveTokens: 0 })
-  assert.match(unknown, /^\[dsh-task-sweep\] 先 finish_task 收尾：3 条\/4KB$/)
+  assert.match(unknown, /^\[dsh-task-sweep\] 先 fold_step 收尾：3 条\/4KB$/)
   assert.ok(!/省/.test(unknown), 'no saving claim when nothing can be claimed')
   const hint = pendingHint({ results: 12, bytes: 33030, saveTokens: 8200 })
-  assert.match(hint, /^\[dsh-task-sweep\] 先 finish_task 收尾：12 条\/32KB$/)
+  assert.match(hint, /^\[dsh-task-sweep\] 先 fold_step 收尾：12 条\/32KB$/)
   assert.ok(!/省/.test(hint), 'no invoice on the nudge: ' + hint)
   assert.ok(hint.length <= 70, 'at most 70 code units: ' + hint.length + ' -> ' + hint)
   assert.ok(Buffer.byteLength(hint, 'utf8') <= 160, 'tail line stays cheap: ' + Buffer.byteLength(hint, 'utf8') + ' B')
   assert.match(pendingHint({ results: 2, bytes: 700, saveTokens: 400 }), /2 条/)
   assert.match(pendingHint({ results: 12, bytes: 33030, saveTokens: 8200 }, { showSaving: true }),
-    /^\[dsh-task-sweep\] 先 finish_task 收尾：12 条\/32KB（省 8\.2k）$/)
+    /^\[dsh-task-sweep\] 先 fold_step 收尾：12 条\/32KB（省 8\.2k）$/)
   const lost = pendingHint({ results: 2, bytes: 0, saveTokens: 0, boundaryLost: true })
-  assert.equal(lost, '[dsh-task-sweep] 压缩后边界丢失，先 finish_task 折一次重新立锚')
+  assert.equal(lost, '[dsh-task-sweep] 压缩后边界丢失，先 fold_step 折一次重新立锚')
   assert.ok(lost.length <= 70 && Buffer.byteLength(lost, 'utf8') <= 160)
 })
 
@@ -671,7 +671,7 @@ test('41. 0.1.11 defaults: fold step-sized text, remind on the first result, coa
 
   const small = reminderText({ results: 2, saveTokens: 400 })
   assert.match(small, /数百 token/)
-  assert.match(small, /先 finish_task\(/)
+  assert.match(small, /先 fold_step\(/)
   const bands = [100, 400, 999].map((saveTokens) => reminderText({ results: 2, saveTokens }))
   assert.equal(new Set(bands).size, 1, 'small savings are one constant band too')
 })
@@ -718,15 +718,15 @@ test('43. pendingResults honors crossUserMessages, and the default stays conserv
 test('44. pendingHint escalates its wording once the model has ignored it', () => {
   const counts = { results: 7, bytes: 10811, saveTokens: 12502 }
   const first = pendingHint(counts, { streak: 1 })
-  assert.match(first, /^\[dsh-task-sweep\] 先 finish_task 收尾：/)
+  assert.match(first, /^\[dsh-task-sweep\] 先 fold_step 收尾：/)
   assert.match(first, /7 条/)
   assert.ok(!/已催/.test(first))
   const nagged = pendingHint(counts, { streak: 3 })
-  assert.match(nagged, /^\[dsh-task-sweep\] 已催 3 次，请现在收尾：finish_task 折 7 条\//)
+  assert.match(nagged, /^\[dsh-task-sweep\] 已催 3 次，请现在收尾：fold_step 折 7 条\//)
   assert.ok(nagged.length <= 70, 'still one short line: ' + nagged.length + ' -> ' + nagged)
   assert.ok(Buffer.byteLength(nagged, 'utf8') <= 160, 'still a tail line: ' + Buffer.byteLength(nagged, 'utf8') + ' B')
   const lost = pendingHint({ results: 4, bytes: 0, saveTokens: 0, boundaryLost: true }, { streak: 4 })
-  assert.equal(lost, '[dsh-task-sweep] 已催 4 次，压缩后边界丢失，先 finish_task 折一次重新立锚')
+  assert.equal(lost, '[dsh-task-sweep] 已催 4 次，压缩后边界丢失，先 fold_step 折一次重新立锚')
   assert.ok(lost.length <= 70 && Buffer.byteLength(lost, 'utf8') <= 160)
 })
 
