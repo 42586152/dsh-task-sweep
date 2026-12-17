@@ -130,7 +130,7 @@ test('mounts, registers fold_step and writes a mounted line', () => {
   assert.doesNotMatch(definition.description, /replaced by one summary line/,
     'observe must not promise a collapse that never happens')
   const applyDefinition = mount({ logDir: newDir(), mode: 'apply' }).tools.get('fold_step')
-  assert.match(applyDefinition.description, /no summary/, 'the query form is documented for the model')
+  assert.match(applyDefinition.description, /{} only reports what is pending/, 'the query form is documented for the model')
 
   const lines = readJsonl(logFileFor(dir, 'log-plugin'))
   const mounted = lines.find((line) => line.kind === 'mounted')
@@ -607,14 +607,25 @@ test('the prompt section is static and spells out the per-item rule (P5 + 0.3.4)
   // whole system prompt into the history on every turn.
   assert.equal(section.text, mount({ logDir: newDir(), mode: 'apply' }).section().text)
   assert.match(section.text, /fold_step/)
-  assert.match(section.text, /Desktop and GUI work/, 'desktop/screenshot work is called out')
-  assert.match(section.text, /no summary/, 'the query form is documented')
-  assert.match(section.text, /Do NOT fold merely because you finished reading/, 'reads and intermediate findings do not trigger a fold')
-  assert.match(section.text, /AFTER a complete, verified item/, 'fold only after the item is complete and verified')
+  assert.match(section.text, /Fold as soon as the original is spent/, '0.3.11: spent results fold at once, read included')
+  assert.match(section.text, /No stage, verification, or reminder has to come first/, 'no stage gate: the criterion is need for the original')
+  assert.match(section.text, /not which tool produced it or what phase you are in/, 'not a tool-type or phase rule')
+  assert.match(section.text, /Keep the original when you still need it/, 'the other side of the criterion stays')
+  assert.match(section.text, /do not fold yet/, 'not folding yet is an answer')
+  assert.ok(!/Do NOT fold merely because you finished reading|NOT a completed item|Do not fold a lone read/.test(section.text),
+    '0.3.11 removed the tool-source/stage bans that vetoed folding a spent read')
   assert.ok(!/the moment a verified step is complete|Fold after EACH verified step|Anything re-obtainable is worth folding/.test(section.text),
     'old over-eager instructions (fold each read / re-read is cheap) are gone')
+  assert.ok(!/ONE ITEM = ONE VERIFIED STEP|AFTER a complete, verified item|Call it at each REAL milestone/.test(section.text),
+    'the old stage-gated manual is gone')
+  assert.match(section.text, /pending checkpoint line[\s\S]*decision point, not a command/, 'checkpoint stays optional, not a command')
+  assert.match(section.text, /never fold early just to silence it, and not folding is a legitimate answer/, 'anti-pressure guard kept')
+  assert.match(section.text, /do not hoard spent results until the end/, 'anti-hoarding guard kept')
+  assert.match(section.text, /keepRecent:N/, 'the partial-fold outlet stays')
+  assert.match(section.text, /Call forms: fold_step\(\{\}\) only reports what is pending and closes nothing/, 'query form stays')
+  assert.ok(section.text.length <= 2100 && Buffer.byteLength(section.text) <= 2100, '0.3.11 compresses the static section below 2100 chars (0.3.10: 4181)')
   assert.match(section.text, /Before writing your final answer/, 'self-check before the final answer')
-  assert.match(section.text, /fold_step\(\{ auto: true \}\)/, 'auto summary is static and documented')
+  assert.match(section.text, /\{ auto: true \} writes the summary from the newest run_code description/, '0.3.11: auto summary is still static and documented')
   assert.equal(mount({ logDir: newDir(), mode: 'apply' }).section().text, section.text,
     'apply wording is untouched by the observe branch (0.2.6)')
 
@@ -647,9 +658,9 @@ test('observe mode ships one line instead of the nine rules (0.2.6, plan task 8)
   assert.doesNotMatch(observeText, /ONE ITEM = ONE VERIFIED STEP/)
   assert.doesNotMatch(observeText, /Desktop and GUI work/)
   assert.doesNotMatch(observeText, /Folded originals are written to disk/)
-  // And apply is byte-for-byte what it was.
-  assert.ok(applyText.length > 1500, 'apply still carries the full manual')
-  assert.match(applyText, /ONE ITEM = ONE VERIFIED STEP/)
+  // 0.3.11: apply keeps the rules but is compressed; observe stays distinct.
+  assert.ok(applyText.length > 1900 && applyText.length <= 2100, 'apply carries the full rules within the 0.3.11 budget, got ' + applyText.length)
+  assert.match(applyText, /Fold as soon as the original is spent/)
   assert.notEqual(applyText, observeText, 'apply and observe keep distinct texts')
 
   // Same section name and order: switching modes must not re-register under a new slot.
@@ -664,9 +675,10 @@ test('observe mode ships one line instead of the nine rules (0.2.6, plan task 8)
   // 4 B/token is the calibrated figure for this rig (plan task 1), so the plan's
   // "~500 -> ~30 tokens" is checkable here instead of by eyeball.
   const tokens = (value) => Math.round(Buffer.byteLength(value) / 3.8)
-  assert.ok(tokens(applyText) > 400, 'apply is the full manual')
+  // 0.3.11 baseline: 0.3.10 was 4205 B (~1107 tokens); now <= 2100 B (~553 tokens).
+  assert.ok(tokens(applyText) <= 560, 'apply section is compressed to ~<560 tokens, got ' + tokens(applyText))
   assert.ok(tokens(observeText) <= 35, 'observe section is ~30 tokens, got ' + tokens(observeText))
-  assert.ok(tokens(applyText) - tokens(observeText) > 400, 'observe saves ~460 tokens per request')
+  assert.ok(tokens(applyText) - tokens(observeText) > 400, 'observe saves ~500 tokens per request')
 })
 
 test('0.3.4 phase 1: the tail hint only changes the last foldable result copy (injection guard)', () => {
@@ -2192,9 +2204,9 @@ test('0.3.4 phase 2: fold_step schema exposes auto and keeps the query semantics
   const definition = host.tools.get('fold_step')
   assert.equal(definition.parameters.properties.auto.type, 'boolean')
   assert.equal(definition.parameters.additionalProperties, false)
-  assert.match(definition.description, /auto:true/)
+  assert.match(definition.description, /auto: true/)
   const applyDefinition = mount({ logDir: newDir(), mode: 'apply' }).tools.get('fold_step')
-  assert.match(applyDefinition.description, /auto:true/)
+  assert.match(applyDefinition.description, /auto: true/)
 
   const list = messages()
   const exec = { agent: { id: 's-auto-q', session: { id: 's-auto-q', deriveMessages: () => list } } }
@@ -2396,7 +2408,7 @@ test('0.3.7: the tail hint does not repeat every request and never prints 已催
   for (const options of hinted) {
     const text = JSON.stringify(options.messages)
     assert.ok(text.includes('检查点：'))
-    assert.ok(text.includes('已完成并验证且不再需要原文时'))
+    assert.ok(text.includes('原文不再需要就 fold_step('))
     assert.ok(!text.includes('待折 '), 'the fixed checkpoint carries no status count')
     assert.ok(!text.includes('已催'), 'no escalating count pressure')
     assert.ok(!text.includes('仅提示'))
@@ -2448,19 +2460,29 @@ test('0.3.7: keepRecent:N claims older results and leaves the newest N for a lat
   assert.deepEqual(allMarks[1].resultKeys, ['c3'])
 })
 
-test('0.3.8: the static section says fold finished milestones promptly, never for a reminder and never hoard', () => {
+test('0.3.11: the static section folds spent results at once, never for a reminder, never hoarding', () => {
   const host = mount({ logDir: newDir(), mode: 'apply' })
   const text = host.section().text
+  const desc = host.tools.get('fold_step').description
   assert.match(text, /pending checkpoint line/i)
   assert.match(text, /decision point, not a command/i)
-  assert.match(text, /Never fold early to silence it/i)
-  assert.match(text, /do not ignore finished milestones either/i)
-  assert.match(text, /fold promptly instead of hoarding results/i)
-  assert.match(host.tools.get('fold_step').description, /Call it at each REAL milestone/i)
+  assert.match(text, /never fold early just to silence it/i)
+  assert.match(text, /do not hoard spent results until the end/i)
+  assert.match(text, /Fold as soon as the original is spent/i)
+  assert.match(text, /No stage, verification, or reminder has to come first/i)
+  assert.match(desc, /Fold a spent result at once/)
+  assert.match(desc, /no stage, verification or reminder first/)
+  assert.match(desc, /never fold just to silence a checkpoint/)
+  assert.match(desc, /Keep the original if you will still edit, quote or verify it/)
+  assert.ok(!/Call it at each REAL milestone|ONE ITEM = ONE VERIFIED STEP|not a read|merely because you finished reading|Do not fold a lone read/i.test(text + '\n' + desc),
+    'the stage-gated / read-forbidding wording is gone from both')
   assert.match(text, /pass keepRecent:N/)
-  assert.match(text, /exact facts you may need later/)
+  assert.match(text, /exact paths, numbers and test results|paths and line ranges, seq\/step\/call ids, counts, test results/)
   assert.match(host.tools.get('fold_step').parameters.properties.keepRecent.description, /newest N results/)
-  assert.ok(!/已催/.test(text) && !/已催/.test(host.tools.get('fold_step').description))
+  assert.ok(!/已催/.test(text) && !/已催/.test(desc))
+  // 0.3.11 compression budget: section 4181 -> <= 2100 chars; description ~1536 -> <= 1000 chars.
+  assert.ok(text.length <= 2100 && Buffer.byteLength(text) <= 2100, 'section within 2100: ' + text.length + ' chars / ' + Buffer.byteLength(text) + ' B')
+  assert.ok(desc.length <= 1000, 'fold_step description compressed to <= 1000 chars (0.3.10 ~1536), got ' + desc.length)
 })
 
 test('0.3.9: a lost boundary recovers in ONE fold and the next request sweeps only that topic', async () => {

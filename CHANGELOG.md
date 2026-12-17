@@ -2,6 +2,15 @@
 
 本项目的变更按版本倒序记录。更早的细节见 `README.md`，逐条实测证据见 `RESULTS.md`（0.3.1 起不再随发布包附带）。
 
+## 0.3.11（2026-12-17）
+
+把折叠判据从「已验证的里程碑/阶段」改成「这条原文是否还会被用到」，并压缩模型可见常驻文字；**有模型可见文案变化，需重载插件/重启后生效**。提醒门槛、退避节奏、fold 计划/边界恢复/keepRecent/snooze/通道开关与审计字段均不变。
+
+- 判据：静态段 `SECTION_TEXT`、`fold_step` 描述、尾部 `CHECKPOINT_HINT` 统一为 need-based——看一眼就懂、结论已记下的结果（大段 read、已诊断的报错、查过的测试/截图）可以当场折，不必等阶段完成或验证通过；还要引用、编辑、核对的原文先留着。删去 0.3.6 起「not a read」「Do NOT fold merely because you finished reading…」「Do not fold a lone read」「ONE ITEM = ONE VERIFIED STEP / AFTER a complete, verified item / REAL milestone」等按来源/时机禁止的表述，保留「不为消提示早折」「not folding is a legitimate answer」「keepRecent:N」「不折也可以」「不囤到最后」。
+- 压缩（不改行为）：`SECTION_TEXT` apply 段 4181 → 2033 字符（4205 → 2045 B，13 条 bullet 的精简版；observe 段 106 字符未动）；`fold_step` 工具描述 apply 1327 → 902 字符（observe 340 → 247）；`CHECKPOINT_HINT` 改写为 100 code units / 182 B（长度与 0.3.10 相同，不增字）：`[dsh-task-sweep] 检查点：看一眼就懂、原文不再需要就 fold_step({ summary: "结论/路径/数字" })；还要用原文就留着或用 keepRecent:N；不折也可以。`；运行期 context `reminderText` 空闲 47 → 44 字符、带省量约 64 → 61 字符（仅当 `contextReminder:true` 时注册）。未新增系统提示段落或重复句；参数说明未动。
+- 防回归测试：fake-host 更新静态段/工具描述/提示断言并新增反向断言（旧禁令字眼不得回潮）、压缩上限（section ≤ 2100 字符、desc ≤ 1000 字符、hint ≤ 100 字符/182 B）；rewrite 更新 reminderText 与 `CHECKPOINT_HINT` 断言（新判据字眼、`不折也可以`、无计数/催促词）。全套 8 套 **212/212** 通过。
+- 待测问题（不在本轮结论内）：在改写后的判据/更短的提示下，转化率是否提升；「完全不加催促」是否会让模型永远不折——保留为需对照实验验证的问题，不预设。
+
 ## 0.3.10（2026-12-17）
 
 按《提醒有效性诊断报告-0.3.9》修复“提醒发得出来，却没有转化成 fold_step 调用”：**先让 hint→mark 转化可度量，再把尾部 hint 从状态计数改成固定的里程碑检查点。有模型可见文案与审计字段变化，需要重载插件/重启后生效。**
