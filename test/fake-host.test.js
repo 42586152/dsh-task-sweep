@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { apply } from '../lib/index.js'
-import { CHECKPOINT_HINT, DEFAULTS, REASONING_MARK } from '../lib/rewrite.js'
+import { CHECKPOINT_HINT, DEFAULTS, FOLLOWUP_HINT, REASONING_MARK } from '../lib/rewrite.js'
 import { createRuntime } from '../lib/runtime.js'
 import { registerFinishTask } from '../lib/features/finish-task.js'
 import { hasLoneSurrogate } from '../lib/text.js'
@@ -717,8 +717,12 @@ test('0.3.4 phase 1: the tail hint only changes the last foldable result copy (i
   }
   assert.deepEqual(captures[0].messages.slice(0, -1), captures[1].messages.slice(0, -1),
     'a second request leaves the prefix unchanged')
-  assert.equal(captures[0].messages.at(-1).content.at(-1).text, captures[1].messages.at(-1).content.at(-1).text,
-    'the same pending state sends the same line')
+  // 0.3.12: request 1 (streak 1) is the neutral checkpoint; request 3 (streak 3) is the follow-up.
+  const firstText = captures[0].messages.at(-1).content.at(-1).text
+  const thirdText = captures[1].messages.at(-1).content.at(-1).text
+  assert.equal(firstText, CHECKPOINT_HINT, 'first sight of the same pending state is the checkpoint')
+  assert.equal(thirdText, FOLLOWUP_HINT, 'the ignored checkpoint repeats at streak 3 as the follow-up')
+  assert.notEqual(firstText, thirdText, 'the tier changes only at the backoff slot, not per request')
 
   const withContext = mount({
     logDir: newDir(), mode: 'apply', contextReminder: true,
@@ -2405,15 +2409,23 @@ test('0.3.7: the tail hint does not repeat every request and never prints 已催
   assert.equal(hintsIn(dir).length, 3, 'hint cadence is 1/3/7, not every request')
   const hinted = captured.filter((options) => options.messages.some((m) => m.role === 'tool' && m.content.some((b) => b.type === 'text' && b.text.includes('[dsh-task-sweep]'))))
   assert.equal(hinted.length, 3)
-  for (const options of hinted) {
+  for (const [index, options] of hinted.entries()) {
     const text = JSON.stringify(options.messages)
-    assert.ok(text.includes('检查点：'))
-    assert.ok(text.includes('原文不再需要就 fold_step('))
-    assert.ok(!text.includes('待折 '), 'the fixed checkpoint carries no status count')
+    if (index === 0) {
+      assert.ok(text.includes('检查点：'), '0.3.12: the first hint stays the neutral checkpoint')
+      assert.ok(text.includes('原文不再需要就 fold_step('))
+    } else {
+      assert.ok(text.includes('催办：'), '0.3.12: an ignored checkpoint repeats as the follow-up at streak 3 and 7')
+      assert.ok(text.includes('现在就做折叠判断'))
+      assert.ok(text.includes('snoozeTurns:N'))
+    }
+    assert.ok(!text.includes('待折 '), 'the fixed wording carries no status count')
     assert.ok(!text.includes('已催'), 'no escalating count pressure')
     assert.ok(!text.includes('仅提示'))
     assert.ok(!text.includes('请现在收尾'))
   }
+  assert.deepEqual(hintsIn(dir).map((line) => line.streak), [1, 3, 7])
+  assert.deepEqual(hintsIn(dir).map((line) => line.hintKind), ['checkpoint', 'followup', 'followup'])
 })
 
 test('0.3.7: keepRecent:N claims older results and leaves the newest N for a later fold', async () => {
@@ -2577,9 +2589,12 @@ test('0.3.10: audit hint lines carry the wording hash and version, and the repor
   assert.equal(reportJson.conversion.converted, 1)
   assert.equal(reportJson.conversion.items[0].hintHash, hints[0].hintHash, 'the report hands out the wording hash to group by')
   assert.equal(reportJson.conversion.items[0].streak, hints[0].streak)
+  assert.equal(hints[0].hintKind, 'checkpoint', '0.3.12: the first sight is labelled as the neutral checkpoint')
+  assert.equal(reportJson.conversion.items[0].hintKind, 'checkpoint', 'the report passes the tier through for per-tier comparison')
+  assert.equal(hints[0].version, '0.3.12')
 })
 
-test('0.3.10: the checkpoint text stays identical across pending counts and only a mark resets the streak', async () => {
+test('0.3.12: checkpoint at streak 1, fixed follow-up at streak 3; a mark resets to the checkpoint', async () => {
   const dir = newDir()
   const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, remindMinResults: 1, remindMinBytes: 2048 })
   const list = messages()
@@ -2602,14 +2617,21 @@ test('0.3.10: the checkpoint text stays identical across pending counts and only
   assert.equal(JSON.stringify(list), before, 'incoming messages are never mutated')
   const hints = hintsIn(dir).filter((line) => line.hintHash)
   assert.equal(hints.length, 1, 'still in backoff after the first checkpoint')
+  assert.equal(hints[0].hintKind, 'checkpoint')
+  assert.equal(hints[0].version, VERSION)
   assert.equal(captured, null, 'no adapter dispatch: nothing to send')
   host.streamListener().call({ adapterStream: (o) => { captured = o; return 'STREAM' } },
     { sessionId: 's-stable', messages: list }, () => 'NEXT')
   const tail = captured.messages.filter((m) => m.role === 'tool').at(-1).content.at(-1).text
-  assert.equal(tail, CHECKPOINT_HINT, 'the third request emits the same fixed text at a new pending size')
+  assert.equal(tail, FOLLOWUP_HINT, '0.3.12: the ignored checkpoint at streak 3 gets the fixed follow-up, though the pending size changed')
   const all = hintsIn(dir).filter((line) => line.hintHash)
   assert.equal(all.length, 2)
-  assert.equal(all[0].hintHash, all[1].hintHash, 'the wording hash is identical across pending sizes')
+  assert.equal(all[0].hintKind, 'checkpoint')
+  assert.equal(all[1].hintKind, 'followup')
+  assert.deepEqual([all[0].streak, all[1].streak], [1, 3], 'the cadence is unchanged: 1 then 3')
+  assert.notEqual(all[0].hintHash, all[1].hintHash, 'checkpoint and follow-up are different wordings')
+  assert.equal(all[1].version, VERSION)
+  assert.equal(hintsIn(dir).filter((line) => line.kind === 'hint').length, 2, 'not a single hint in between')
   assert.notEqual(all[1].results, all[0].results, 'but the audit log still records that the counts changed')
   // A mark resets the streak: the next request is due again (streak 1), not still in backoff.
   await host.tools.get('fold_step').execute({ summary: 'first item done' }, {
@@ -2626,4 +2648,12 @@ test('0.3.10: the checkpoint text stays identical across pending counts and only
   assert.equal(afterMark.length, 3, 'after a mark the reminder restarts at streak 1')
   assert.equal(afterMark.at(-1).streak, 1)
   assert.equal(afterMark.at(-1).hintHash, afterMark[0].hintHash, 'the text is the same fixed checkpoint')
+  assert.equal(afterMark.at(-1).hintKind, 'checkpoint')
+  const reportJson = JSON.parse(await host.tools.get('sweep_report').execute({ json: true }, { agent: { id: 's-stable', session: { id: 's-stable' } } }))
+  assert.deepEqual(reportJson.conversion.items.map((item) => item.hintKind), ['checkpoint', 'followup', 'checkpoint'])
+  assert.deepEqual(reportJson.conversion.items.map((item) => item.version), [VERSION, VERSION, VERSION])
+  assert.notEqual(reportJson.conversion.items[0].hintHash, reportJson.conversion.items[1].hintHash)
+  const reportText = await host.tools.get('sweep_report').execute({}, { agent: { id: 's-stable', session: { id: 's-stable' } } })
+  assert.match(reportText, /streak=1 \[checkpoint\] 待折/)
+  assert.match(reportText, /streak=3 \[followup\] 待折/)
 })

@@ -410,6 +410,28 @@ test('0.3.10: hints that never became marks are called out instead of reading as
   assert.match(formatReport(summarizeSession({ sessionId: 's-none', events: [], marks: [] })), /没有 hint 记录/)
 })
 
+test('0.3.12: hintConversion passes hintKind through only when the hint line carries it', () => {
+  const events = [
+    { ts: 1, kind: 'hint', streak: 1, results: 2, bytes: 4000, saveTokens: 100, hintKind: 'checkpoint', hintHash: 'aaaaaaaaaaaa', version: '0.3.12' },
+    { ts: 2, kind: 'dispatch' },
+    { ts: 3, kind: 'hint', streak: 3, results: 2, bytes: 4000, saveTokens: 100, hintKind: 'followup', hintHash: 'bbbbbbbbbbbb', version: '0.3.12' },
+    { ts: 4, kind: 'hint', streak: 7, results: 3, bytes: 5000, saveTokens: 100 },
+  ]
+  const c = hintConversion(events)
+  assert.deepEqual(c.items.map((item) => item.hintKind), ['checkpoint', 'followup', undefined])
+  assert.ok(!('hintKind' in c.items[2]), 'a legacy hint line is never given an invented kind')
+  assert.deepEqual(c.items.map((item) => item.hintHash), ['aaaaaaaaaaaa', 'bbbbbbbbbbbb', undefined])
+  assert.equal(c.total, 3, 'the summary still counts every hint')
+  const report = summarizeSession({ sessionId: 's-kind', events, marks: [] })
+  const roundTrip = JSON.parse(JSON.stringify(report))
+  assert.deepEqual(roundTrip.conversion.items.map((item) => item.hintKind ?? null), ['checkpoint', 'followup', null], 'JSON keeps the field only on lines that had it')
+  assert.ok(!('hintKind' in roundTrip.conversion.items[2]))
+  const text = formatReport(report)
+  assert.match(text, /streak=1 \[checkpoint\] 待折 2 条\/4 KB/)
+  assert.match(text, /streak=3 \[followup\] 待折 2 条\/4 KB/)
+  assert.ok(!/streak=7 \[/.test(text), 'a line without a kind prints exactly as before')
+})
+
 test('0.3.10: the count is positional: a hint written after its own dispatch sees zero more requests', () => {
   // Real write order: the dispatch line (request carrying the hint) is written before the hint,
   // and a mark is written during that request's processing. No new dispatch line in between = 0.

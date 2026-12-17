@@ -4,6 +4,7 @@ import test from 'node:test'
 import {
   canonicalJson,
   CHECKPOINT_HINT,
+  FOLLOWUP_HINT,
   claimWindow,
   contentBytes,
   countImages,
@@ -12,6 +13,7 @@ import {
   imageTokensOf,
   measureMessages,
   pendingHint,
+  hintKindFor,
   attachHint,
   shouldEmitHint,
   pendingResults,
@@ -728,23 +730,52 @@ test('43. pendingResults honors crossUserMessages, and the default stays conserv
   assert.deepEqual(crossed.entries.map((e) => e.callId), ['c2', 'c3'], 'the interrupted step becomes claimable again')
 })
 
-test('44. 0.3.10: the checkpoint never escalates with streak; the repeat cadence still backs off', () => {
+test('44. 0.3.12: first sight is the neutral checkpoint; ignored checkpoints get the fixed follow-up at 3/7/15...', () => {
   const counts = { results: 7, bytes: 10811, saveTokens: 12502 }
-  for (const streak of [1, 3, 7, 15, 31, 99, undefined, null]) {
-    assert.equal(pendingHint(counts, { streak }), CHECKPOINT_HINT, 'streak never changes the text')
+  for (const streak of [undefined, null, 1, 2, 0, -1, NaN]) {
+    assert.equal(pendingHint(counts, { streak }), CHECKPOINT_HINT, 'first sight stays the neutral checkpoint: streak ' + streak)
+    assert.equal(hintKindFor(streak), 'checkpoint')
   }
-  assert.ok(!/已催|请现在收尾|仅提示/.test(CHECKPOINT_HINT))
+  for (const streak of [3, 7, 15, 31, 99]) {
+    assert.equal(pendingHint(counts, { streak }), FOLLOWUP_HINT, 'an ignored checkpoint gets the fixed follow-up at streak ' + streak)
+    assert.equal(hintKindFor(streak), 'followup')
+    assert.equal(pendingHint({ results: 1, bytes: 10, saveTokens: 0 }, { streak }), FOLLOWUP_HINT, 'same fixed follow-up at any pending size')
+  }
+  assert.equal(hintKindFor('3'), 'followup', 'numeric strings from a log still classify')
+  assert.equal(hintKindFor('nope'), 'checkpoint')
+  for (const text of [CHECKPOINT_HINT, FOLLOWUP_HINT]) {
+    assert.ok(!/已催|请现在收尾|仅提示/.test(text))
+  }
   assert.match(CHECKPOINT_HINT, /原文不再需要就 fold_step/)
   assert.ok(!/已完成并验证|里程碑/.test(CHECKPOINT_HINT), '0.3.11: the need criterion replaces verified-stage wording')
+  // 0.3.12: the follow-up is an ask with executable low-cost actions and an honest defer.
+  assert.ok(FOLLOWUP_HINT.length <= 200 && Buffer.byteLength(FOLLOWUP_HINT, 'utf8') <= 300,
+    'fixed follow-up stays short (155 chars / 265 B): ' + FOLLOWUP_HINT.length + ' chars / ' + Buffer.byteLength(FOLLOWUP_HINT, 'utf8') + ' B')
+  assert.match(FOLLOWUP_HINT, /催办/)
+  assert.match(FOLLOWUP_HINT, /现在/)
+  assert.match(FOLLOWUP_HINT, /fold_step\(\{ summary: "…" \}\)/)
+  assert.match(FOLLOWUP_HINT, /\{ auto: true \}/)
+  assert.match(FOLLOWUP_HINT, /keepRecent:N/)
+  assert.match(FOLLOWUP_HINT, /snoozeTurns:N/)
+  assert.match(FOLLOWUP_HINT, /不要为消提醒误折还要用的原文/)
+  assert.ok(!/已催|请现在收尾|仅提示|阶段|里程碑/.test(FOLLOWUP_HINT), 'never the harmful pressure wording')
+  assert.ok(!/\d+\s*条|省|KB|token|次/.test(FOLLOWUP_HINT), 'no count, streak or saving invoice: ' + FOLLOWUP_HINT)
+  // The streak only picks the fixed tier; counts and size never change the wording inside a tier.
+  assert.equal(pendingHint({ results: 19, bytes: 48973, saveTokens: 7054 }, { streak: 3 }), pendingHint({ results: 1, bytes: 1, saveTokens: 0 }, { streak: 3 }))
+  // Probe-only extras still append to whichever tier was picked.
+  assert.equal(pendingHint({ results: 12, bytes: 33030, saveTokens: 8200 }, { streak: 3, showSaving: true }), FOLLOWUP_HINT + '（省 8.2k）')
+  assert.equal(pendingHint({ results: 12, bytes: 33030 }, { streak: 7, showCounts: true }), FOLLOWUP_HINT + '（待折 12 条/32KB）')
+  assert.equal(pendingHint({ results: 12, bytes: 33030, saveTokens: 8200 }, { streak: 3, showCounts: true, showSaving: true }), FOLLOWUP_HINT + '（待折 12 条/32KB）（省 8.2k）')
   const lost = pendingHint({ results: 4, bytes: 4096, saveTokens: 0, boundaryLost: true }, { streak: 99 })
-  assert.equal(lost, CHECKPOINT_HINT)
-  assert.ok(!/重新立锚|压缩后边界丢失/.test(lost), 'the regular checkpoint replaces the old re-anchor line')
+  assert.equal(lost, FOLLOWUP_HINT, 'recovery uses the same tier the streak picks')
+  assert.ok(!/重新立锚|压缩后边界丢失/.test(lost), 'the regular wording replaces the old re-anchor line')
+  assert.equal(pendingHint({ results: 4, bytes: 4096, saveTokens: 0, boundaryLost: true }, { streak: 1 }), CHECKPOINT_HINT)
+  for (const bad of [0, -1, 1.5, NaN, Infinity, '3', null, undefined]) assert.equal(shouldEmitHint(bad), false)
 
   // Geometric repeat cadence unchanged: 1, 3, 7, 15, 31... (2^k - 1), silent in between.
   const emitted = []
   for (let streak = 1; streak <= 40; streak += 1) if (shouldEmitHint(streak)) emitted.push(streak)
   assert.deepEqual(emitted, [1, 3, 7, 15, 31])
-  for (const bad of [0, -1, 1.5, NaN, Infinity, '3', null, undefined]) assert.equal(shouldEmitHint(bad), false)
 })
 
 test('45. a failed tool result is never pending work, but it still anchors the item (C12)', () => {

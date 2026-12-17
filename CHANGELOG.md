@@ -2,6 +2,16 @@
 
 本项目的变更按版本倒序记录。更早的细节见 `README.md`，逐条实测证据见 `RESULTS.md`（0.3.1 起不再随发布包附带）。
 
+## 0.3.12（2026-12-17）
+
+给尾部提醒加回分层的「催办」：首次仍发中性检查点，被忽略后的后续发送点改发固定催办文案；**有模型可见文案与审计字段变化，需重载插件/重启后生效**。静态段/工具说明、提醒门槛、退避节奏、fold 计划、边界恢复、keepRecent、snooze 与通道开关均不变。
+
+- 触发证据（0.3.11 下）：mv 主会话+子代理 0.3.11 挂载后 66 dispatch / 8 hint / 0 mark；独立子代理 probe-0311 23 dispatch / 4 hint / 0 mark；本会话 0.3.11 后 8 hint / 0 mark（全会话唯一 mark 是人为正对照）。中性检查点文案未转化为 `fold_step` 调用。
+- 分层文案：`lib/rewrite.js` 新增导出 `FOLLOWUP_HINT`（155 字符 / 265 B）与 `hintKindFor(streak)`；`pendingHint(counts, { streak })` 在 `results > 0` 时：无 streak 或 streak < 3 返回 `CHECKPOINT_HINT`（100 字符 / 182 B 不变），streak ≥ 3 返回 `FOLLOWUP_HINT`；同一 streak 下不随 counts/bytes 抖动，`showSaving`/`showCounts` 探针后缀照旧追加。`FOLLOWUP_HINT` 含「催办」「现在」，给出 `fold_step({ summary: "…" })`、`fold_step({ auto: true })`、`keepRecent:N`、`snoozeTurns:N`，并写明「不要为消提醒误折还要用的原文」；不含「已催」「请现在收尾」、计数/streak/省量。
+- 发送与预览：`lib/features/stream.js` 仅在 `shouldEmitHint(streak)`（1/3/7/15/31…）为真时发 hint，并传 `streak: hintStreakNow`，因此 1 发检查点、3/7/15… 发催办。运行时独有的 `lib/features/pressure.js`（token-meter 预览）本轮同步补上一处最小修正：它早已传 `streak`，但漏了与实发相同的 `shouldEmitHint` 退避门槛（0.3.7 起既有偏差：静默回合仍预测一行，只影响估算，不影响实发）。补后预览仅在 1/3/7… 出提示且档位与实发一致；实测 8 个连续请求：第 1 回合预览/实发均为 CHECKPOINT（streak 1），第 3、7 回合均为 FOLLOWUP（streak 3、7），其余静默，8/8 逐条消息逐字节一致，预览不写 streak/审计行。
+- 可度量：`hint` 审计行新增 `hintKind: "checkpoint" | "followup"`；`hintConversion()` 逐条透传 `items[].hintKind`（旧日志无字段不输出、不伪造），文本账本该条后附注类型；`version` 记为 0.3.12，`hintHash` 仍为实际发出文案的 sha256 前 12 位（检查点与催办不同）。
+- 测试：rewrite 39/44 加 `FOLLOWUP_HINT` 选档、固定文案、护栏/禁用词/长度上限与同 streak 不抖动断言；report 新增 `hintKind` 透传与旧日志不伪造断言；fake-host 端到端验证首条 checkpoint、streak 3 起 followup、两者 `hintHash` 不同且 `version === 0.3.12`、`hintConversion.items[].hintKind` 一致。全套 8 套 **213/213** 通过（212 条基线 + 1 条新增 report 用例）。
+
 ## 0.3.11（2026-12-17）
 
 把折叠判据从「已验证的里程碑/阶段」改成「这条原文是否还会被用到」，并压缩模型可见常驻文字；**有模型可见文案变化，需重载插件/重启后生效**。提醒门槛、退避节奏、fold 计划/边界恢复/keepRecent/snooze/通道开关与审计字段均不变。
