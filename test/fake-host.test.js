@@ -5,10 +5,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { apply } from '../lib/index.js'
-import { DEFAULTS, REASONING_MARK } from '../lib/rewrite.js'
+import { CHECKPOINT_HINT, DEFAULTS, REASONING_MARK } from '../lib/rewrite.js'
 import { createRuntime } from '../lib/runtime.js'
 import { registerFinishTask } from '../lib/features/finish-task.js'
 import { hasLoneSurrogate } from '../lib/text.js'
+import { VERSION } from '../lib/meta.js'
 
 const image = (bytes) => ({
   type: 'image',
@@ -584,7 +585,7 @@ test('the runtime-context snapshot shows pending work, then disappears after a m
   // the request itself refreshes the estimate, so the next assembly can show it
   host.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-c', messages: list }, () => 'NEXT')
   const shown = context.text({ agent: { session: { id: 's-c' } } })
-  assert.match(shown, /没折/, 'the model is told there is unclosed work')
+  assert.match(shown, /未折结果/, 'the model is told there is unclosed work')
   assert.match(shown, /fold_step/, 'and what to do about it')
   // One fixed sentence: a snapshot that changed with every result would replace the
   // runtime context on almost every request.
@@ -608,7 +609,10 @@ test('the prompt section is static and spells out the per-item rule (P5 + 0.3.4)
   assert.match(section.text, /fold_step/)
   assert.match(section.text, /Desktop and GUI work/, 'desktop/screenshot work is called out')
   assert.match(section.text, /no summary/, 'the query form is documented')
-  assert.match(section.text, /the moment a verified step is complete/, 'fold immediately, at the verified step')
+  assert.match(section.text, /Do NOT fold merely because you finished reading/, 'reads and intermediate findings do not trigger a fold')
+  assert.match(section.text, /AFTER a complete, verified item/, 'fold only after the item is complete and verified')
+  assert.ok(!/the moment a verified step is complete|Fold after EACH verified step|Anything re-obtainable is worth folding/.test(section.text),
+    'old over-eager instructions (fold each read / re-read is cheap) are gone')
   assert.match(section.text, /Before writing your final answer/, 'self-check before the final answer')
   assert.match(section.text, /fold_step\(\{ auto: true \}\)/, 'auto summary is static and documented')
   assert.equal(mount({ logDir: newDir(), mode: 'apply' }).section().text, section.text,
@@ -678,7 +682,8 @@ test('0.3.4 phase 1: the tail hint only changes the last foldable result copy (i
   const runtime = { adapterStream: (options) => { captures.push(options); return 'STREAM' } }
   const send = () => host.streamListener().call(runtime, { sessionId: 's-inject', messages: list }, () => 'NEXT')
   assert.equal(send(), 'STREAM')
-  assert.equal(send(), 'STREAM')
+  assert.equal(send(), 'NEXT', 'backoff: the second consecutive request carries no hint')
+  assert.equal(send(), 'STREAM', 'third request emits again (streak 3)')
   assert.equal(captures.length, 2)
   assert.equal(JSON.stringify(list), snapshot, 'the original messages are never mutated')
   assert.equal(host.section().text, sectionBefore, 'the hint never enters the prompt section')
@@ -1112,7 +1117,7 @@ test('0.1.11: the nudge rides the newest tool result, even before any mark exist
   const tail = captured.messages[2].content
   assert.equal(captured.messages[2].role, 'tool')
   assert.equal(tail.length, 3, 'one extra text block on the newest result')
-  assert.match(tail[2].text, /1 条\//)
+  assert.equal(tail[2].text, CHECKPOINT_HINT, 'the fixed decision checkpoint rides the newest result')
   assert.match(tail[2].text, /fold_step/)
   assert.equal(list[2].content.length, 2, 'input not mutated')
 
@@ -1228,7 +1233,7 @@ test('0.1.13: a request no mark can match must still carry the tail hint', async
   assert.equal(returned, 'STREAM', 'before 0.1.13 this returned NEXT and the nudge never left')
   assert.ok(captured, 'the hinted request was dispatched')
   const tailText = captured.messages[captured.messages.length - 1].content.slice(-1)[0].text
-  assert.match(tailText, /^\[dsh-task-sweep\] 先 fold_step 收尾：1 条\//)
+  assert.equal(tailText, CHECKPOINT_HINT)
 
   const lines = readJsonl(logFileFor(dir, 'log-s'))
   assert.ok(lines.some((l) => l.kind === 'skip' && l.reason === 'no-key-match'), 'the skip is still recorded')
@@ -1245,9 +1250,9 @@ test('50. the runtime-context reminder is opt-in: the default registers no secti
   assert.equal(typeof on.contextProvider()?.text, 'function', 'the old channel can be switched back on')
 })
 
-test('51. a compaction that destroys the boundary still produces the nudge', async () => {
+test('51. a compaction that destroys the boundary recovers the topic floor and still nudges', async () => {
   const dir = newDir()
-  const host = mount({ logDir: dir, mode: 'apply' })
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentResults: 0 })
   const tool = host.tools.get('fold_step')
   const live = messages()
   await tool.execute(
@@ -1255,7 +1260,8 @@ test('51. a compaction that destroys the boundary still produces the nudge', asy
     { agent: { id: 's-b', session: { id: 's-b', deriveMessages: () => live } } },
   )
 
-  // The history was rebuilt: the anchored call id c1 is gone, so nothing is claimable.
+  // The history was rebuilt: the anchored call id c1 is gone, so recovery uses the last
+  // genuine user message as the floor. c9 is claimable again in this very window.
   const rebuilt = [
     { id: 'u-2', role: 'user', source: { kind: 'user' }, content: [textBlock('go on')] },
     {
@@ -1282,11 +1288,13 @@ test('51. a compaction that destroys the boundary still produces the nudge', asy
   assert.equal(returned, 'STREAM', 'the nudge goes out instead of staying silent')
   const last = captured.messages[captured.messages.length - 1]
   assert.match(JSON.stringify(last.content), /fold_step/, 'the hint still rides the newest result')
+  assert.ok(JSON.stringify(last.content).includes('检查点：'), 'it is the ordinary checkpoint hint')
+  assert.doesNotMatch(JSON.stringify(last.content), /重新立锚|压缩后边界丢失/)
 })
 
-test('59. the runtime-context snapshot at the tail does not hide the re-anchor nudge', async () => {
+test('59. the runtime-context snapshot at the tail does not hide the recovered-window nudge', async () => {
   const dir = newDir()
-  const host = mount({ logDir: dir, mode: 'apply' })
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentResults: 0 })
   const tool = host.tools.get('fold_step')
   const live = messages()
   await tool.execute(
@@ -1294,9 +1302,8 @@ test('59. the runtime-context snapshot at the tail does not hide the re-anchor n
     { agent: { id: 's-c', session: { id: 's-c', deriveMessages: () => live } } },
   )
   // Exactly the shape a real request has after a restart: the anchored call id is gone AND
-  // the request ends with a user-role runtime-context snapshot. Counting "results since the
-  // human turn" by breaking on any user role returned 0 here, so 0.1.15's re-anchor line
-  // never left the process (measured: 0 hints after the restart).
+  // the request ends with a user-role runtime-context snapshot. The recovery floor is the
+  // last GENUINE user message, so the snapshot neither cuts the window nor moves its start.
   const rebuilt = [
     { id: 'u-3', role: 'user', source: { kind: 'user' }, content: [textBlock('go on')] },
     {
@@ -1326,14 +1333,15 @@ test('59. the runtime-context snapshot at the tail does not hide the re-anchor n
     { sessionId: 's-c', messages: rebuilt },
     () => 'NEXT',
   )
-  assert.equal(returned, 'STREAM', 'the re-anchor nudge goes out even though a snapshot ends the request')
+  assert.equal(returned, 'STREAM', 'the recovered-window nudge goes out even though a snapshot ends the request')
   // The hint rides the newest TOOL result; the runtime-context snapshot stays last and must
   // not be touched (it is rebuilt by the host, and rewriting it would churn the tail).
   const tailSnapshot = captured.messages[captured.messages.length - 1]
   assert.equal(tailSnapshot.role, 'user')
   assert.equal(JSON.stringify(tailSnapshot), JSON.stringify(rebuilt[rebuilt.length - 1]), 'the snapshot is untouched')
-  const withHint = captured.messages.filter((m) => m.role === 'tool' && /压缩后边界丢失/.test(JSON.stringify(m.content)))
-  assert.equal(withHint.length, 1, 'exactly one result carries the re-anchor line')
+  const withHint = captured.messages.filter((m) => m.role === 'tool' && JSON.stringify(m.content).includes('检查点：'))
+  assert.equal(withHint.length, 1, 'exactly one result carries the ordinary hint')
+  assert.ok(!/重新立锚|压缩后边界丢失/.test(JSON.stringify(captured.messages)))
 })
 
 test('52. folding does not count its own receipt as pending work', async () => {
@@ -1750,7 +1758,8 @@ test('66. a failed result is not pending work, and the query names the real reas
   assert.ok(!/低于清理门槛/.test(query), 'the wrong reason is gone: ' + query)
 
   // Mixed item: the count and the size describe only what a fold can actually release.
-  const host = mount({ logDir: newDir(), mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, remindMinResults: 1, remindMinBytes: 512 })
+  const mixedDir = newDir()
+  const host = mount({ logDir: mixedDir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, remindMinResults: 1, remindMinBytes: 512 })
   const list = [
     ...failedResult(true),
     { id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
@@ -1763,7 +1772,9 @@ test('66. a failed result is not pending work, and the query names the real reas
     { sessionId: 's-mix', messages: list }, () => 'NEXT')
   const tail = captured.messages[captured.messages.length - 1].content
   const tailText = tail[tail.length - 1].text
-  assert.match(tailText, /^\[dsh-task-sweep\] 先 fold_step 收尾：1 条\//, 'one foldable result, not two: ' + tailText)
+  assert.equal(tailText, CHECKPOINT_HINT)
+  const mixedHint = eventsIn(mixedDir).filter((line) => line.kind === 'hint').pop()
+  assert.equal(mixedHint.results, 1, 'the audit counts one foldable result, not two')
 })
 
 
@@ -2335,9 +2346,9 @@ test('0.3.4 phase 2: an auto receipt is discounted and never becomes pending wor
   assert.match(query, /这一项还没有工具结果，或者都已收尾/)
 })
 
-test('0.3.4 phase 2: auto on a lost boundary still resets with the deterministic fallback', async () => {
+test('0.3.4 phase 2: auto on a lost boundary recovers at the topic floor', async () => {
   const dir = newDir()
-  const host = mount({ logDir: dir, mode: 'apply' })
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
   const sid = 's-auto-lost'
   const list = runCodeMessages('旧项')
   const exec = { agent: { id: sid, session: { id: sid, deriveMessages: () => list } } }
@@ -2346,11 +2357,251 @@ test('0.3.4 phase 2: auto on a lost boundary still resets with the deterministic
   const reply = await host.tools.get('fold_step').execute({ auto: true }, {
     agent: { id: sid, session: { id: sid, deriveMessages: () => rebuilt } },
   })
-  assert.match(reply, /^已完成：自动收尾（上一项的边界已随历史重建消失/)
+  assert.match(reply, /^已完成：新描述/, 'auto reads the description of the newly claimed call')
   const mark = readJsonl(marksFileFor(dir)).filter((line) => line.sessionId === sid).at(-1)
-  assert.equal(mark.summary, '自动收尾')
-  assert.equal(mark.resultKeys.length, 0, 'the boundary-lost branch still claims nothing')
+  assert.equal(mark.summary, '新描述')
+  assert.deepEqual(mark.resultKeys, ['c9'], 'the first fold claims the recovered window')
   const markLog = readJsonl(logFileFor(dir, 'log-s-auto-lost')).filter((line) => line.kind === 'mark').at(-1)
   assert.equal(markLog.boundaryLost, true)
+  assert.equal(markLog.results, 1)
   assert.equal(markLog.auto, true)
+
+  let captured = null
+  const returned = host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: sid, messages: rebuilt },
+    () => 'NEXT',
+  )
+  assert.equal(returned, 'STREAM')
+  assert.match(JSON.stringify(captured.messages), /\[已完成\] 新描述/, 'the very next request sweeps the claimed result')
+})
+
+// --- 0.3.7: no escalating nudge pressure; geometric repeat cadence; partial claims -------------
+test('0.3.7: the tail hint does not repeat every request and never prints 已催 counts', () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, remindMinResults: 1, remindMinBytes: 2048 })
+  const list = messages()
+  const captured = []
+  for (let turn = 0; turn < 8; turn += 1) {
+    host.streamListener().call(
+      { adapterStream: (options) => { captured.push(options); return 'STREAM' } },
+      { sessionId: 's-backoff', messages: list },
+      () => 'NEXT',
+    )
+  }
+  // emitted at streak 1, 3 and 7 only
+  assert.equal(hintsIn(dir).length, 3, 'hint cadence is 1/3/7, not every request')
+  const hinted = captured.filter((options) => options.messages.some((m) => m.role === 'tool' && m.content.some((b) => b.type === 'text' && b.text.includes('[dsh-task-sweep]'))))
+  assert.equal(hinted.length, 3)
+  for (const options of hinted) {
+    const text = JSON.stringify(options.messages)
+    assert.ok(text.includes('检查点：'))
+    assert.ok(text.includes('已完成并验证且不再需要原文时'))
+    assert.ok(!text.includes('待折 '), 'the fixed checkpoint carries no status count')
+    assert.ok(!text.includes('已催'), 'no escalating count pressure')
+    assert.ok(!text.includes('仅提示'))
+    assert.ok(!text.includes('请现在收尾'))
+  }
+})
+
+test('0.3.7: keepRecent:N claims older results and leaves the newest N for a later fold', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const tool = host.tools.get('fold_step')
+  const list = [
+    { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [textBlock('go')] },
+    { id: 'a-1', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c1', name: 'run_code', arguments: {} }] },
+    { id: 'r-1', role: 'tool', toolCallId: 'c1', isError: false, source: { kind: 'tool', callId: 'c1' }, content: [textBlock('a'.repeat(2000))] },
+    { id: 'a-2', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c2', name: 'run_code', arguments: {} }] },
+    { id: 'r-2', role: 'tool', toolCallId: 'c2', isError: false, source: { kind: 'tool', callId: 'c2' }, content: [textBlock('b'.repeat(2000))] },
+    { id: 'a-3', role: 'assistant', source: { kind: 'model', provider: 'f', model: 'm' }, content: [{ type: 'tool-call', id: 'c3', name: 'run_code', arguments: {} }] },
+    { id: 'r-3', role: 'tool', toolCallId: 'c3', isError: false, source: { kind: 'tool', callId: 'c3' }, content: [textBlock('c'.repeat(2000))] },
+  ]
+  const sid = 's-partial'
+  const exec = { agent: { id: sid, session: { id: sid, deriveMessages: () => list } } }
+  const reply = await tool.execute({ summary: '前两步完成', keepRecent: 1 }, exec)
+  assert.match(reply, /本项 2 条结果/)
+  assert.match(reply, /最新 1 条结果/)
+  const marks = readJsonl(marksFileFor(dir)).filter((line) => line.sessionId === sid)
+  assert.equal(marks.length, 1)
+  assert.deepEqual(marks[0].resultKeys, ['c1', 'c2'])
+  assert.equal(marks[0].lastCallId, 'c2', 'boundary sits at the last CLAIMED result')
+  assert.equal(marks[0].keptRecent, 1)
+
+  // The next request folds c1/c2 and leaves c3 visible; the newest result is not swept early.
+  let captured = null
+  host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: sid, messages: list },
+    () => 'NEXT',
+  )
+  const results = captured.messages.filter((m) => m.role === 'tool')
+  assert.match(JSON.stringify(results[0].content), /已完成/)
+  assert.match(JSON.stringify(results[1].content), /已完成/)
+  assert.ok(results[2].content.some((b) => b.type === 'text' && b.text.startsWith('c'.repeat(50))), 'newest result stays raw')
+
+  // A later fold claims the kept result.
+  const second = await tool.execute({ summary: '第三步完成' }, exec)
+  assert.match(second, /本项 1 条结果/)
+  const allMarks = readJsonl(marksFileFor(dir)).filter((line) => line.sessionId === sid)
+  assert.equal(allMarks.length, 2)
+  assert.deepEqual(allMarks[1].resultKeys, ['c3'])
+})
+
+test('0.3.8: the static section says fold finished milestones promptly, never for a reminder and never hoard', () => {
+  const host = mount({ logDir: newDir(), mode: 'apply' })
+  const text = host.section().text
+  assert.match(text, /pending checkpoint line/i)
+  assert.match(text, /decision point, not a command/i)
+  assert.match(text, /Never fold early to silence it/i)
+  assert.match(text, /do not ignore finished milestones either/i)
+  assert.match(text, /fold promptly instead of hoarding results/i)
+  assert.match(host.tools.get('fold_step').description, /Call it at each REAL milestone/i)
+  assert.match(text, /pass keepRecent:N/)
+  assert.match(text, /exact facts you may need later/)
+  assert.match(host.tools.get('fold_step').parameters.properties.keepRecent.description, /newest N results/)
+  assert.ok(!/已催/.test(text) && !/已催/.test(host.tools.get('fold_step').description))
+})
+
+test('0.3.9: a lost boundary recovers in ONE fold and the next request sweeps only that topic', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
+  const sid = 's-lost-recover'
+  const tool = host.tools.get('fold_step')
+  const call = (id) => ({
+    id: 'a-' + id, role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+    content: [{ type: 'tool-call', id, name: 'run_code', arguments: { description: id } }],
+  })
+  const result = (id, text, withImage = false) => ({
+    id: 'r-' + id, role: 'tool', toolCallId: id, isError: false, source: { kind: 'tool', callId: id },
+    content: withImage ? [textBlock(text), image(180000)] : [textBlock(text)],
+  })
+  const before = runCodeMessages('压缩前旧项')
+  await tool.execute({ summary: '压缩前旧项' }, {
+    agent: { id: sid, session: { id: sid, deriveMessages: () => before } },
+  })
+  const restored = [
+    { id: 'u-old', role: 'user', source: { kind: 'user' }, content: [textBlock('旧主题')] },
+    call('c-old'), result('c-old', 'OLD-TOPIC: ' + 'o'.repeat(3000)),
+    { id: 'u-new', role: 'user', source: { kind: 'user' }, content: [textBlock('新主题')] },
+    call('c9'), result('c9', 'AGENT-LIST: ' + 'a'.repeat(3000), true),
+    call('c10'), result('c10', 'ROUTE-CHECK: ' + 'r'.repeat(3000)),
+    { id: 'u-context', role: 'user', source: { kind: 'runtime-context', form: 'snapshot', sections: [] },
+      content: [textBlock('Current working directory: E:\\dsh')] },
+  ]
+  const exec = { agent: { id: sid, session: { id: sid, deriveMessages: () => restored } } }
+  const peek = await tool.execute({}, exec)
+  assert.match(peek, /待清：2 条结果/)
+  assert.doesNotMatch(peek, /只重置边界|边界已随历史重建消失/)
+
+  // includePrevious is deliberately on: a lost anchor cannot license crossing an older topic.
+  const reply = await tool.execute({ summary: '恢复项', includePrevious: true }, exec)
+  assert.match(reply, /^已完成：恢复项/)
+  assert.match(reply, /本项 2 条结果/)
+  assert.doesNotMatch(reply, /边界已随历史重建消失|只重置边界/)
+  const marks = readJsonl(marksFileFor(dir)).filter((line) => line.sessionId === sid)
+  assert.equal(marks.length, 2)
+  const mark = marks.at(-1)
+  assert.deepEqual(mark.resultKeys, ['c9', 'c10'], 'the first fold claims the recovered window for real')
+  assert.equal(mark.lastCallId, 'c10')
+  const markLog = readJsonl(logFileFor(dir, 'log-' + sid)).filter((line) => line.kind === 'mark').at(-1)
+  assert.equal(markLog.boundaryLost, true, 'the loss stays observable')
+  assert.equal(markLog.results, 2)
+
+  let captured = null
+  const returned = host.streamListener().call(
+    { adapterStream: (options) => { captured = options; return 'STREAM' } },
+    { sessionId: sid, messages: restored },
+    () => 'NEXT',
+  )
+  assert.equal(returned, 'STREAM', 'the next request is dispatched after the sweep')
+  const out = captured.messages
+  const outJson = JSON.stringify(out)
+  assert.match(outJson, /\[已完成\] 恢复项/)
+  assert.ok(!outJson.includes('AGENT-LIST: '), 'c9 original is swept')
+  assert.ok(!outJson.includes('ROUTE-CHECK: '), 'c10 original is swept')
+  assert.equal(JSON.stringify(out[2].content), JSON.stringify(restored[2].content),
+    'the older topic result is untouched')
+  assert.ok(outJson.includes('OLD-TOPIC: '), 'the older topic stays visible')
+  assert.equal(out.at(-1), restored.at(-1), 'the runtime-context snapshot keeps its identity')
+  const sweep = readJsonl(logFileFor(dir, 'log-' + sid)).filter((line) => line.kind === 'sweep').at(-1)
+  assert.equal(sweep.results, 2)
+  assert.equal(sweep.markAt, mark.at)
+})
+
+// --- 0.3.10: measurable hint→mark conversion + fixed checkpoint text -----------------------------
+test('0.3.10: audit hint lines carry the wording hash and version, and the report counts the conversion', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, remindMinResults: 1, remindMinBytes: 2048 })
+  const list = messages()
+  const send = () => host.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-conv', messages: list }, () => 'NEXT')
+  send()
+  await host.tools.get('fold_step').execute({ summary: 'tested item' }, {
+    agent: { id: 's-conv', session: { id: 's-conv', deriveMessages: () => list } },
+  })
+  send()
+  const log = logFileFor(dir, 'log-s-conv')
+  const hints = readJsonl(log).filter((line) => line.kind === 'hint')
+  assert.equal(hints.length, 1, 'one checkpoint, one audit line')
+  assert.match(hints[0].hintHash, /^[0-9a-f]{12}$/, 'a wording fingerprint, not an id of the request')
+  assert.equal(hints[0].version, VERSION)
+  assert.equal(hints[0].results, 1, 'the counts are still in the log for analysis')
+  assert.equal(hints[0].bytes, list[2].content[0].text.length + 180000)
+  const reportText = await host.tools.get('sweep_report').execute({}, { agent: { id: 's-conv', session: { id: 's-conv' } } })
+  assert.match(reportText, /## 提醒转化/)
+  assert.match(reportText, /已发 1 条 hint → 3 个请求内出现 mark 的 1 条（100\.0%）/)
+  const reportJson = JSON.parse(await host.tools.get('sweep_report').execute({ json: true }, { agent: { id: 's-conv', session: { id: 's-conv' } } }))
+  assert.equal(reportJson.conversion.total, 1)
+  assert.equal(reportJson.conversion.converted, 1)
+  assert.equal(reportJson.conversion.items[0].hintHash, hints[0].hintHash, 'the report hands out the wording hash to group by')
+  assert.equal(reportJson.conversion.items[0].streak, hints[0].streak)
+})
+
+test('0.3.10: the checkpoint text stays identical across pending counts and only a mark resets the streak', async () => {
+  const dir = newDir()
+  const host = mount({ logDir: dir, mode: 'apply', keepRecentImages: 0, keepRecentResults: 0, remindMinResults: 1, remindMinBytes: 2048 })
+  const list = messages()
+  const runtime = { adapterStream: () => 'STREAM' }
+  const send = () => host.streamListener().call(runtime, { sessionId: 's-stable', messages: list }, () => 'NEXT')
+  send()
+  // More work arrives with a new pending size: the very next streak-1-slot is not due yet, but
+  // the text the gate would emit must be the same fixed checkpoint once it is.
+  list.push(
+    { id: 'a-more', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'c-more', name: 'run_code', arguments: {} }] },
+    { id: 'r-more', role: 'tool', toolCallId: 'c-more', isError: false, source: { kind: 'tool', callId: 'c-more' },
+      content: [textBlock('more output '.repeat(1000))] },
+  )
+  const before = JSON.stringify(list)
+  let captured = null
+  const returned = host.streamListener().call({ adapterStream: (o) => { captured = o; return 'STREAM' } },
+    { sessionId: 's-stable', messages: list }, () => 'NEXT')
+  assert.equal(returned, 'NEXT', 'the second request is silent: next() handles it')
+  assert.equal(JSON.stringify(list), before, 'incoming messages are never mutated')
+  const hints = hintsIn(dir).filter((line) => line.hintHash)
+  assert.equal(hints.length, 1, 'still in backoff after the first checkpoint')
+  assert.equal(captured, null, 'no adapter dispatch: nothing to send')
+  host.streamListener().call({ adapterStream: (o) => { captured = o; return 'STREAM' } },
+    { sessionId: 's-stable', messages: list }, () => 'NEXT')
+  const tail = captured.messages.filter((m) => m.role === 'tool').at(-1).content.at(-1).text
+  assert.equal(tail, CHECKPOINT_HINT, 'the third request emits the same fixed text at a new pending size')
+  const all = hintsIn(dir).filter((line) => line.hintHash)
+  assert.equal(all.length, 2)
+  assert.equal(all[0].hintHash, all[1].hintHash, 'the wording hash is identical across pending sizes')
+  assert.notEqual(all[1].results, all[0].results, 'but the audit log still records that the counts changed')
+  // A mark resets the streak: the next request is due again (streak 1), not still in backoff.
+  await host.tools.get('fold_step').execute({ summary: 'first item done' }, {
+    agent: { id: 's-stable', session: { id: 's-stable', deriveMessages: () => list } },
+  })
+  list.push(
+    { id: 'a-after', role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' },
+      content: [{ type: 'tool-call', id: 'c-after', name: 'run_code', arguments: {} }] },
+    { id: 'r-after', role: 'tool', toolCallId: 'c-after', isError: false, source: { kind: 'tool', callId: 'c-after' },
+      content: [textBlock('after the mark '.repeat(500))] },
+  )
+  host.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-stable', messages: list }, () => 'NEXT')
+  const afterMark = hintsIn(dir).filter((line) => line.hintHash)
+  assert.equal(afterMark.length, 3, 'after a mark the reminder restarts at streak 1')
+  assert.equal(afterMark.at(-1).streak, 1)
+  assert.equal(afterMark.at(-1).hintHash, afterMark[0].hintHash, 'the text is the same fixed checkpoint')
 })

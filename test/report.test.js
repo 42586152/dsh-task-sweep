@@ -8,6 +8,8 @@ import {
   formatReport,
   formatSessionList,
   handleReportRequest,
+  hintConversion,
+  HINT_CONVERSION_WINDOW,
   listSessions,
   logFileName,
   marksFileName,
@@ -334,4 +336,92 @@ test('0.3.3 P0-4: handleReportRequest honors an explicit session argument', () =
   const fallback = handleReportRequest({ dir, args: { session: '' }, sessionId: 'current-session' })
   assert.match(fallback, /CURRENT ledger/)
   assert.doesNotMatch(fallback, /OTHER ledger/, 'an empty session falls back to the current one')
+})
+
+// ---------------------------------------------------------------------------
+// 0.3.10 (P0): hint→mark conversion is measured, not guessed
+// ---------------------------------------------------------------------------
+test('0.3.10: hintConversion attributes each hint to its next mark by dispatch count', () => {
+  assert.equal(HINT_CONVERSION_WINDOW, 3)
+  const ev = [
+    { ts: 1, kind: 'hint', streak: 1, results: 2, bytes: 4000, saveTokens: 100 },
+    { ts: 2, kind: 'dispatch' },
+    { ts: 3, kind: 'dispatch' },
+    { ts: 4, kind: 'mark', summary: 'done' },
+    { ts: 5, kind: 'hint', streak: 1, results: 1, bytes: 3000, saveTokens: 80 },
+    { ts: 6, kind: 'dispatch' },
+    { ts: 7, kind: 'dispatch' },
+    { ts: 8, kind: 'dispatch' },
+    { ts: 9, kind: 'dispatch' },
+    { ts: 10, kind: 'mark', summary: 'late' },
+    { ts: 11, kind: 'hint', streak: 1, results: 3, bytes: 5000, saveTokens: 90 },
+    { ts: 12, kind: 'dispatch' },
+  ]
+  const c = hintConversion(ev)
+  assert.equal(c.window, 3, 'the default window is three requests')
+  assert.equal(c.total, 3)
+  assert.deepEqual(c.items.map((i) => i.requestsToMark), [2, 4, null])
+  assert.deepEqual(c.items.map((i) => i.converted), [true, false, false], '2 requests is in, 4 is late, no mark is unknown')
+  assert.equal(c.converted, 1)
+  assert.equal(c.late, 1)
+  assert.equal(c.withoutMark, 1)
+  assert.equal(c.unconverted, 2)
+  assert.equal(c.rate, 1 / 3, 'rate counts the hint-level window, not the late mark')
+  assert.equal(hintConversion(ev, { window: 4 }).converted, 2, 'window is an option')
+  assert.equal(hintConversion(ev, { window: 1 }).converted, 0)
+  assert.equal(hintConversion(ev, { window: 0 }).window, 3, 'a nonsense window falls back to the default')
+  // Edge shapes never throw and never invent a conversion.
+  assert.equal(hintConversion([]).rate, null)
+  assert.equal(hintConversion(undefined).total, 0)
+  assert.equal(hintConversion([{ kind: 'hint' }]).items[0].requestsToMark, null)
+})
+
+test('0.3.10: the conversion is independent of marks-file authority and is JSON-serializable', () => {
+  const events = [
+    { ts: 1, kind: 'hint', streak: 1, results: 1, bytes: 4000, saveTokens: 100 },
+    dispatch({ ts: 2 }), dispatch({ ts: 3 }),
+    { ts: 4, kind: 'mark', summary: 'done', results: 1, bytes: 10, saveBytes: 9, saveTokens: 2 },
+  ]
+  const report = summarizeSession({ sessionId: 's-conv', events, marks: [mark()] })
+  assert.equal(report.conversion.total, 1)
+  assert.equal(report.conversion.converted, 1)
+  assert.equal(report.conversion.items[0].requestsToMark, 2, 'the mark line closes the dispatch count')
+  assert.deepEqual(JSON.parse(JSON.stringify(report)), report)
+  const text = formatReport(report)
+  assert.match(text, /## 提醒转化/)
+  assert.match(text, /已发 1 条 hint → 3 个请求内出现 mark 的 1 条（100\.0%）/)
+  assert.match(text, /streak=1 待折 1 条\/4 KB  2 个请求后 mark \(窗口内\)/)
+  assert.ok(!report.checks.some((check) => /转化 0 条/.test(check.text)), 'a converted hint is not flagged')
+})
+
+test('0.3.10: hints that never became marks are called out instead of reading as savings', () => {
+  const events = [
+    { ts: 1, kind: 'hint', streak: 1, results: 19, bytes: 48973, saveTokens: 7054 },
+    { ts: 2, kind: 'dispatch' },
+    { ts: 3, kind: 'dispatch' },
+  ]
+  const report = summarizeSession({ sessionId: 's-zero', events, marks: [] })
+  assert.equal(report.conversion.converted, 0)
+  assert.equal(report.conversion.withoutMark, 1)
+  const text = formatReport(report)
+  assert.match(text, /至今没有后续 mark 的 1 条/)
+  assert.match(text, /无后续 mark/)
+  assert.ok(report.checks.some((check) => /已发 1 条 hint，3 个请求内的转化 0 条/.test(check.text)), 'the failure is named')
+  assert.match(formatReport(summarizeSession({ sessionId: 's-none', events: [], marks: [] })), /没有 hint 记录/)
+})
+
+test('0.3.10: the count is positional: a hint written after its own dispatch sees zero more requests', () => {
+  // Real write order: the dispatch line (request carrying the hint) is written before the hint,
+  // and a mark is written during that request's processing. No new dispatch line in between = 0.
+  const events = [
+    { ts: 1, kind: 'dispatch' },
+    { ts: 1, kind: 'hint', streak: 1, results: 1, bytes: 3000 },
+    { ts: 1, kind: 'mark', summary: 'same ms' },
+  ]
+  const c = hintConversion(events)
+  assert.equal(c.items[0].requestsToMark, 0, 'zero further requests: the mark was the next action')
+  assert.equal(c.items[0].converted, true)
+  // The opposite shape (a hand-built fixture putting the hint first) still never goes negative.
+  const reverse = hintConversion([{ ts: 1, kind: 'hint' }, { ts: 1, kind: 'dispatch' }, { ts: 1, kind: 'mark' }])
+  assert.equal(reverse.items[0].requestsToMark, 1, 'one dispatch line sits after the hint line')
 })

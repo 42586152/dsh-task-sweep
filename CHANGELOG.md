@@ -2,6 +2,57 @@
 
 本项目的变更按版本倒序记录。更早的细节见 `README.md`，逐条实测证据见 `RESULTS.md`（0.3.1 起不再随发布包附带）。
 
+## 0.3.10（2026-12-17）
+
+按《提醒有效性诊断报告-0.3.9》修复“提醒发得出来，却没有转化成 fold_step 调用”：**先让 hint→mark 转化可度量，再把尾部 hint 从状态计数改成固定的里程碑检查点。有模型可见文案与审计字段变化，需要重载插件/重启后生效。**
+
+- P0 度量：`lib/report.js` 新增纯函数 `hintConversion(events, { window })`（默认 `HINT_CONVERSION_WINDOW = 3`）。按审计文件顺序，对每条 `hint` 找到其后的下一个 `mark`，`requestsToMark` = 两者之间 `dispatch` 的行数（0 = mark 就是下一个动作）；逐条输出 `requestsToMark` / `nextMarkAt` / `converted`，汇总 `total` / `converted` / `unconverted` / `late` / `withoutMark` / `rate`。`sweep_report` 的 JSON 新增 `conversion` 对象，文本账本新增「提醒转化」一节；「自检」在有 hint 而窗口内转化为 0 时给出 warn。摘要不读 marks 文件也不受其权威性影响，旧日志无需重跑即可用同一函数复算。
+- 审计字段：`hint` 行新增 `hintHash`（实际发送文案的 sha256 前 12 位；固定文案下同一版本每条相同）与 `version`，用于按文案/版本分组比较转化率；`results` / `bytes` / `saveTokens` / `streak` 仍照旧写入，状态数字只在日志里，不再进模型可见文本。
+- P1 检查点：`pendingHint` 由「有未折结果：N 条/X KB；完成并验证的步骤就 fold_step（仍需最新结果用 keepRecent:1）」改为固定一句 `[dsh-task-sweep] 检查点：已完成并验证且不再需要原文时，可 fold_step({ summary: "结论/路径/数字" })；仍需最新结果用 keepRecent:N；不折也可以。`（100 code units / 182 B）。文本不含计数、省量、streak、「已催」「请现在收尾」等升压措辞，也不随 pending 数抖动；给出具体摘要形状与「仍需最新结果用 keepRecent:N / 不折也可以」的退路。`hintShowSaving:true` 仍追加省量后缀；`showCounts:true` 仅作探针参数追加旧计数（默认不发）。
+- 静态说明 `meta.js` 第 4 条改为解释检查点：「pending checkpoint line … decision point, not a command … Never fold early to silence it … not folding is a legitimate answer … do not ignore finished milestones either … fold promptly instead of hoarding results … use keepRecent:N or simply wait」；保留防过折与不囤积的平衡。
+- 未改动：提醒门槛 `nudgeWorthIt` / `remindMinResults` / `remindMinBytes`、几何退避 `shouldEmitHint`（1/3/7/15/31）、`contextReminder` 默认 false、fold 计划 / 边界恢复 / keepRecent / snooze 行为。未凭猜测调门槛或加密提醒。
+- 测试：206 → 212 条。rewrite 59（重写 #39/#44 为固定检查点、计数不抖动、streak 不变词、`showSaving`/`showCounts` 仅探针）；report 18 → 22（逐条归因、窗口边界 3、无后续 mark、窗口外 late、JSON 可序列化、0 转化自检）；fake-host 85 → 87（hint 日志 `hintHash`/`version` + `sweep_report` 端到端读回转化；待折量变化文案与 hash 不变、mark 重置 streak 为 1）。其余套件计数不变。
+- 版本 0.3.10 同步 `package.json`、`lib/meta.js`、`test/config.test.js`；三处副本一致（运行时保留其独有的 `lib/index.js` 与 `lib/features/pressure.js`，其 `previewOutgoingRequest` 仍调用同签名的 `pendingHint`）。
+- 复测方法：新会话 `sweep_report({ json: true }).conversion` 或 `node bin/sweep-report.mjs --session <id> --json`；同口径看 `rate`、逐条 `requestsToMark`、`items[].streak`，并用 `items[].version` / `hintHash` 区分新旧文案。报告会话前 146 条事件（94 dispatch / 20 hint / 2 mark）基线：3 请求内转化 0 条，14 条窗口外、6 条无后续 mark。后续同口径实测见 `相关报告/提醒转化-0.3.10-基线.md`。
+## 0.3.9（2026-12-17）
+
+修复 compaction 后 fold_step 写空 mark、已用完结果永远不再折叠的问题。**有运行时行为变化，需要重载插件/重启后生效。**
+
+- 根因：插件压缩重建历史后，旧 mark 的 call id 消失，`claimWindow` 置 `boundaryLost`；随后 `pendingResults` 直接返回空窗，`fold_step` 只写空 `resultKeys` mark，下一次请求依然 `no-key-match`。模型侧也有责任：主会话在首次 `fold_step` 前长期未折，之后的正常提醒未再触发调用。
+- 修复：边界丢失仍如实标记 `boundaryLost:true`，但恢复窗口从最后一条真实 user 消息之后开始正常扫描；`fold_step` 当次就认领当前 topic floor 的结果，下一次请求即真正 sweep。绝不越过更早用户主题；`includePrevious` 在无锚点时也不跨界；不动 `source.kind:compaction` 检查点。
+- `runtime.pendingOf/pendingCounts/nudgeWorthIt`、`stream`、`finish-task` 去掉 `boundaryLost` 空窗短路，统一用真实可扫计数与同一提醒门槛；去掉旧的“只重置边界/重新立锚”文案；删除无调用者的 `resultsSinceHumanTurn`；`report` 文案说明按最后真实用户消息后恢复。
+- 运行时独有的 `lib/features/pressure.js` 同步恢复语义（`quietPendingOf` 不再丢 entries/stats，export 仍标 boundaryLost），token-meter 预测与真实发送一致；未覆盖其它窗口的 `lib/index.js`。
+- 测试：rewrite 59/59、fake-host 85/85，全八套 206 条；新增回归覆盖纯 topic-floor 恢复、一次 fold_step 认领 2 条、下一请求真 sweep 且旧主题原样保留。
+- 版本 0.3.9：同步 `package.json`、`lib/meta.js`、`test/config.test.js`；三处副本一致（运行时保留其独特的 `index.js`/`pressure.js`）。
+
+## 0.3.8（2026-12-17）
+
+纠正 0.3.7 把提醒写成“仅提示”后模型长期不折叠的过冲，**有模型可见文案变化**；退避节奏、`keepRecent` 能力、折叠阈值与通道开关不变。
+
+- 实测重启后的本会话：39 步 / 37 次工具调用里 fold_step 为 0，hint 已按 1/3/7/15/31 发出却被模型在推理中当纯通知忽略，结果堆积到 55 条 / 约 46KB。
+- 静态说明与 fold_step 工具描述改回平衡表述：每个真正完成并验证的里程碑应主动折，不要囤到最后；同时保留“读/中间结论不算项”“还需原文别折”“仍需最新结果用 keepRecent:N”。
+- 运行时提醒与尾部提醒去掉“仅提示”，改为“已完成并验证的步骤就 fold_step”；尾部提示补充“仍需最新结果用 keepRecent:1”。保留几何退避与不含“已催 N 次 / 请现在收尾”的防过折约束。
+- 更新/新增回归断言：静态段与工具说明同时包含里程碑主动折与不为清提示早折；reminder 与尾部 hint 不再含“仅提示/已催/请现在收尾”；版本号同步为 0.3.8。
+
+## 0.3.7（2026-12-17）
+
+去掉“已催 N 次”的升级催促，改为退避提醒 + 可局部认领，**有模型可见文案与 fold_step 参数变化**；折叠阈值/通道开关不变。
+
+- 尾部提醒与运行时提醒不再打印“已催 N 次”“请现在收尾”，统一写“有未折结果…仅提示，本项真正做完且不再需要原文时再 fold_step”；实测隔壁会话 720 次请求发了 600 次提醒、streak 升到 112，模型为消提示把整窗待处理结果折掉。
+- 同一 mark 下尾部提醒改为几何退避（streak 1、3、7、15、31… 才发送，中间静默；folding 或 snooze 结束后重置），不再每请求重复。
+- `fold_step` 新增 `keepRecent:N`：只认领本项较旧的未折结果，把最新 N 条留给下一步（边界停在最后认领项），回执与 mark 记 keptRecent；下一步再 fold_step 即可认领这些结果。
+- 静态说明补充：提醒只是信息不是命令、不要为清提醒而折、摘要必须带后续可能要用的确切路径/行号/seq/数字/测试结果。
+- 新增/更新回归测试：无“已催”文案、1/3/7/15 退避节奏、keepRecent 局部认领与二次认领、静态说明与工具描述检查；版本号同步为 0.3.7。
+
+## 0.3.6（2026-12-16）
+
+抑制 `fold_step` 收尾过度积极：只把模型可见的指导与提醒文案改回“真正做完再折”，**有模型可见文案变化**；折叠机制、提醒门槛/频率、spill 与三个通道开关不变。
+
+- 静态 section 不再写 “Fold after EACH verified step”“Anything re-obtainable is worth folding: re-read a file”，改为明确：读文档、形成中间结论或部分分析不算已完成项；若还要基于原文编辑、引用或核对，先不要折；真正完成并验证后再折。
+- `fold_step` 工具说明同步改为“只在真做完且不再需要原文时调用”，不再要求每读完一步或每改一次屏幕就调用。
+- 运行时上下文提醒 `reminderText` 与尾部 hint `pendingHint`（普通、已催 N 次、压缩后边界丢失）从“先 fold_step 收尾 / 请现在收尾”改为“真正做完、不再需要原文时再 fold_step”；保留原有预算（单行 ≤70 code units / ≤160 B）。
+- 更新回归断言并新增反向断言，确保旧催促措辞不再出现；版本号同步为 0.3.6。
+
 ## 0.3.5（2026-12-15）
 
 工具改名以消除与任务卡“完成”的语义混淆，**有运行时接口变化**。

@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import {
   canonicalJson,
+  CHECKPOINT_HINT,
   claimWindow,
   contentBytes,
   countImages,
@@ -12,6 +13,7 @@ import {
   measureMessages,
   pendingHint,
   attachHint,
+  shouldEmitHint,
   pendingResults,
   planRewrite,
   planToolArgs,
@@ -423,15 +425,15 @@ test('24. image tokens come from pixels, not from the PNG size', () => {
 
 test('25. the reminder is short, and the done-criterion lives in the static section', () => {
   const rich = reminderText({ results: 12, saveTokens: 8600 })
-  assert.match(rich, /本项有结果没折/)
-  assert.match(rich, /先 fold_step\(/)
+  assert.match(rich, /本项有未折结果；已完成并验证的步骤就 fold_step\(/)
+  assert.ok(!/仅提示|请现在收尾|已催/.test(rich), 'a status line still states the milestone action, not just a passive notice')
   assert.match(rich, /1 万级 token/)
   assert.ok(!/\d+ 条结果/.test(rich), 'no exact count: it would change on every result')
   assert.ok(!rich.includes('判据'), 'the criterion belongs to the static section, not to a per-request line')
 
   const idle = reminderText({ results: 3, saveTokens: 0 })
-  assert.equal(idle, '本项有结果没收尾；做完了就 fold_step({ summary: "…" })。')
-  assert.ok(idle.length <= 48, 'nothing to save -> as short as it can be: ' + idle.length + ' chars')
+  assert.equal(idle, '本项有未折结果；已完成并验证的步骤就 fold_step({ summary: "…" })。')
+  assert.ok(idle.length <= 60, 'nothing to save -> as short as it can be: ' + idle.length + ' chars')
   assert.ok(!idle.includes('几条'), 'not even a count: the line must be constant')
 })
 
@@ -471,9 +473,11 @@ test('27. pendingResults: current item only, claimed keys excluded, split per en
   assert.equal(after.entries[0].callId, 'c2', 'the previous boundary cuts earlier results')
 
   const lost = pendingResults(messages, { previousBoundary: 'gone' })
-  assert.equal(lost.boundaryLost, true, 'a vanished boundary is reported, never guessed')
-  assert.equal(lost.results, 0)
-  assert.equal(lost.lastCallId, 'c2', 'and it still offers an anchor for the next mark')
+  assert.equal(lost.boundaryLost, true, 'a vanished boundary is still observable')
+  assert.equal(lost.startIndex, 1, 'but recovery uses the last genuine user message as its floor')
+  assert.equal(lost.results, 2, 'the recovered window is claimable in this same fold')
+  assert.deepEqual(lost.entries.map((entry) => entry.callId), ['c1', 'c2'])
+  assert.equal(lost.lastCallId, 'c2', 'and the newest call is still the anchor for the next mark')
 })
 
 test('28. summarizeResults sums the split without mixing currencies', () => {
@@ -562,8 +566,8 @@ test('34. includePrevious crosses the latest user message only when a mark ancho
 test('35. includePrevious with a lost boundary does not reset the item', () => {
   const messages = [userMessage(), callMessage('c2', 'run_code'), resultMessage('c2', [image(50000)])]
   const window = claimWindow(messages, 'gone-call-id', { ignoreUserBoundary: true })
-  assert.equal(window.boundaryLost, false, 'the topic floor is a usable boundary')
-  assert.equal(window.startIndex, 1)
+  assert.equal(window.boundaryLost, true, 'the vanished anchor is still reported')
+  assert.equal(window.startIndex, 1, 'but the topic floor remains the usable boundary')
 })
 
 test('36. migrateKey drops the old content-hash suffix and keeps new keys', () => {
@@ -609,27 +613,32 @@ test('38. step-sized text folds by default (cleanAllText), tiny text still stays
   assert.ok(kept.stats.tooSmall >= 1)
 })
 
-test('39. pendingHint (0.3.4): a tagged one-line nudge with the pending count, saving only on request', () => {
+test('39. pendingHint (0.3.10): one fixed decision checkpoint -- no count, no per-request churn', () => {
   assert.equal(pendingHint({ results: 0, bytes: 0, saveTokens: 0 }), '')
-  assert.equal(pendingHint({ results: 0, bytes: 9000, saveTokens: 900 }), '')
-
-  // 0.1.15: a compaction destroys the mark boundary, so nothing is claimable -- the nudge
-  // still goes out, and it must not invent a saving figure it cannot compute.
-  // 0.1.22: the pending count and size are back; only the saving figure stays opt-in.
-  const unknown = pendingHint({ results: 3, bytes: 4000, saveTokens: 0 })
-  assert.match(unknown, /^\[dsh-task-sweep\] 先 fold_step 收尾：3 条\/4KB$/)
-  assert.ok(!/省/.test(unknown), 'no saving claim when nothing can be claimed')
+  assert.equal(pendingHint({ results: 0, bytes: 9000, saveTokens: 900 }), '', 'nothing claimable means no line')
+  assert.equal(pendingHint(null), '')
+  assert.equal(pendingHint({ results: 1, bytes: 10 }), CHECKPOINT_HINT)
   const hint = pendingHint({ results: 12, bytes: 33030, saveTokens: 8200 })
-  assert.match(hint, /^\[dsh-task-sweep\] 先 fold_step 收尾：12 条\/32KB$/)
-  assert.ok(!/省/.test(hint), 'no invoice on the nudge: ' + hint)
-  assert.ok(hint.length <= 70, 'at most 70 code units: ' + hint.length + ' -> ' + hint)
-  assert.ok(Buffer.byteLength(hint, 'utf8') <= 160, 'tail line stays cheap: ' + Buffer.byteLength(hint, 'utf8') + ' B')
-  assert.match(pendingHint({ results: 2, bytes: 700, saveTokens: 400 }), /2 条/)
-  assert.match(pendingHint({ results: 12, bytes: 33030, saveTokens: 8200 }, { showSaving: true }),
-    /^\[dsh-task-sweep\] 先 fold_step 收尾：12 条\/32KB（省 8\.2k）$/)
-  const lost = pendingHint({ results: 2, bytes: 0, saveTokens: 0, boundaryLost: true })
-  assert.equal(lost, '[dsh-task-sweep] 压缩后边界丢失，先 fold_step 折一次重新立锚')
-  assert.ok(lost.length <= 70 && Buffer.byteLength(lost, 'utf8') <= 160)
+  assert.equal(hint, pendingHint({ results: 1, bytes: 2048, saveTokens: 0 }), 'counts and size never change the wording')
+  assert.equal(hint, pendingHint({ results: 19, bytes: 48973, saveTokens: 7054 }), 'same text at every pending size')
+  assert.ok(hint.startsWith('[dsh-task-sweep] 检查点：'))
+  assert.match(hint, /已完成并验证且不再需要原文时/)
+  assert.match(hint, /可 fold_step\(\{ summary: "结论\/路径\/数字" \}\)/)
+  assert.match(hint, /仍需最新结果用 keepRecent:N/)
+  assert.match(hint, /不折也可以/)
+  assert.ok(!/已催|请现在收尾|仅提示|立即|必须/.test(hint), 'neutral checkpoint, never pressure: ' + hint)
+  assert.ok(!/\d+ 条|省|K\)|KB/.test(hint), 'no status count or invoice: ' + hint)
+  assert.ok(hint.length <= 110, 'at most 110 code units: ' + hint.length + ' -> ' + hint)
+  assert.ok(Buffer.byteLength(hint, 'utf8') <= 190, 'tail line stays cheap: ' + Buffer.byteLength(hint, 'utf8') + ' B')
+  // Probe-only extras stay opt-in and are not part of the shipped checkpoint.
+  const withSaving = pendingHint({ results: 12, bytes: 33030, saveTokens: 8200 }, { showSaving: true })
+  assert.equal(withSaving, CHECKPOINT_HINT + '（省 8.2k）')
+  assert.equal(pendingHint({ results: 1, bytes: 1000, saveTokens: 0 }, { showSaving: true }), CHECKPOINT_HINT)
+  const withCounts = pendingHint({ results: 12, bytes: 33030 }, { showCounts: true })
+  assert.equal(withCounts, CHECKPOINT_HINT + '（待折 12 条/32KB）')
+  const lost = pendingHint({ results: 2, bytes: 4096, saveTokens: 0, boundaryLost: true })
+  assert.equal(lost, CHECKPOINT_HINT, 'recovery uses the same fixed checkpoint')
+  assert.ok(!/重新立锚|压缩后边界丢失/.test(lost), 'a lost boundary is no longer an empty-window instruction')
 })
 
 test('40. attachHint rides the newest foldable result, never mutates or touches folded/error results', () => {
@@ -671,7 +680,7 @@ test('41. 0.1.11 defaults: fold step-sized text, remind on the first result, coa
 
   const small = reminderText({ results: 2, saveTokens: 400 })
   assert.match(small, /数百 token/)
-  assert.match(small, /先 fold_step\(/)
+  assert.match(small, /已完成并验证的步骤就 fold_step\(/)
   const bands = [100, 400, 999].map((saveTokens) => reminderText({ results: 2, saveTokens }))
   assert.equal(new Set(bands).size, 1, 'small savings are one constant band too')
 })
@@ -699,6 +708,8 @@ test('42. crossUserMessages: a mark reaches past a mid-item user message; withou
   assert.equal(noMark.startIndex, 6)
   const lost = claimWindow(messages, 'gone', { crossUserMessages: true })
   assert.equal(lost.boundaryLost, true, 'a vanished mark still resets instead of guessing')
+  assert.equal(lost.startIndex, 6, 'recovery falls back to the topic floor and never crosses it')
+  assert.equal(lost.crossedUser, false)
 })
 
 test('43. pendingResults honors crossUserMessages, and the default stays conservative', () => {
@@ -715,19 +726,21 @@ test('43. pendingResults honors crossUserMessages, and the default stays conserv
   assert.deepEqual(crossed.entries.map((e) => e.callId), ['c2', 'c3'], 'the interrupted step becomes claimable again')
 })
 
-test('44. pendingHint escalates its wording once the model has ignored it', () => {
+test('44. 0.3.10: the checkpoint never escalates with streak; the repeat cadence still backs off', () => {
   const counts = { results: 7, bytes: 10811, saveTokens: 12502 }
-  const first = pendingHint(counts, { streak: 1 })
-  assert.match(first, /^\[dsh-task-sweep\] 先 fold_step 收尾：/)
-  assert.match(first, /7 条/)
-  assert.ok(!/已催/.test(first))
-  const nagged = pendingHint(counts, { streak: 3 })
-  assert.match(nagged, /^\[dsh-task-sweep\] 已催 3 次，请现在收尾：fold_step 折 7 条\//)
-  assert.ok(nagged.length <= 70, 'still one short line: ' + nagged.length + ' -> ' + nagged)
-  assert.ok(Buffer.byteLength(nagged, 'utf8') <= 160, 'still a tail line: ' + Buffer.byteLength(nagged, 'utf8') + ' B')
-  const lost = pendingHint({ results: 4, bytes: 0, saveTokens: 0, boundaryLost: true }, { streak: 4 })
-  assert.equal(lost, '[dsh-task-sweep] 已催 4 次，压缩后边界丢失，先 fold_step 折一次重新立锚')
-  assert.ok(lost.length <= 70 && Buffer.byteLength(lost, 'utf8') <= 160)
+  for (const streak of [1, 3, 7, 15, 31, 99, undefined, null]) {
+    assert.equal(pendingHint(counts, { streak }), CHECKPOINT_HINT, 'streak never changes the text')
+  }
+  assert.ok(!/已催|请现在收尾|仅提示/.test(CHECKPOINT_HINT))
+  const lost = pendingHint({ results: 4, bytes: 4096, saveTokens: 0, boundaryLost: true }, { streak: 99 })
+  assert.equal(lost, CHECKPOINT_HINT)
+  assert.ok(!/重新立锚|压缩后边界丢失/.test(lost), 'the regular checkpoint replaces the old re-anchor line')
+
+  // Geometric repeat cadence unchanged: 1, 3, 7, 15, 31... (2^k - 1), silent in between.
+  const emitted = []
+  for (let streak = 1; streak <= 40; streak += 1) if (shouldEmitHint(streak)) emitted.push(streak)
+  assert.deepEqual(emitted, [1, 3, 7, 15, 31])
+  for (const bad of [0, -1, 1.5, NaN, Infinity, '3', null, undefined]) assert.equal(shouldEmitHint(bad), false)
 })
 
 test('45. a failed tool result is never pending work, but it still anchors the item (C12)', () => {
@@ -915,4 +928,22 @@ test('0.3.3 P0-2: argsPurpose truncation never leaves a lone surrogate', () => {
   const parsed = JSON.parse(plan.map.get(0)[0].arguments)
   assert.equal(hasLoneSurrogate(parsed._swept), false, 'the marker text is valid Unicode')
   assert.ok(parsed._swept.endsWith(' · ' + 'a'.repeat(59)), 'the cut emoji is dropped whole, not split')
+})
+
+test('0.3.9: a lost boundary recovers the last topic floor and never reaches an older topic', () => {
+  const messages = [
+    userMessage(),
+    callMessage('old1', 'run_code'), resultMessage('old1', [textBlock('old'.repeat(600))]),
+    { ...userMessage(), id: 'u-2' },
+    callMessage('new1', 'run_code'), resultMessage('new1', [textBlock('a'.repeat(2000))]),
+    callMessage('new2', 'run_code'), resultMessage('new2', [textBlock('b'.repeat(2000))]),
+    { id: 'u-ctx', role: 'user', source: { kind: 'runtime-context' }, content: [textBlock('context')] },
+  ]
+  for (const options of [{}, { crossUserMessages: true }, { ignoreUserBoundary: true }]) {
+    const lost = pendingResults(messages, { previousBoundary: 'gone', ...options })
+    assert.equal(lost.boundaryLost, true, 'the missing anchor is still reported')
+    assert.equal(lost.startIndex, 4, 'recovery starts after the last GENUINE user message')
+    assert.deepEqual(lost.entries.map((entry) => entry.callId), ['new1', 'new2'], 'only the current topic is claimable')
+    assert.equal(lost.entries.some((entry) => entry.callId === 'old1'), false, 'the older topic is never reached')
+  }
 })

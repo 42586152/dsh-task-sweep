@@ -66,8 +66,8 @@ test('the folded-away duplicate defaults for the other channels never appear as 
   }
 })
 
-test('0.3.5: the reported VERSION matches package.json', () => {
+test('0.3.10: the reported VERSION matches package.json', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   assert.equal(VERSION, pkg.version)
-  assert.equal(VERSION, '0.3.5')
+  assert.equal(VERSION, '0.3.10')
 })
