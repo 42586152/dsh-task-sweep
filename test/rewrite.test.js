@@ -427,7 +427,7 @@ test('24. image tokens come from pixels, not from the PNG size', () => {
 
 test('25. the reminder is short, and the done-criterion lives in the static section', () => {
   const rich = reminderText({ results: 12, saveTokens: 8600 })
-  assert.match(rich, /本项有未折结果；原文不再需要就 fold_step\(/)
+  assert.match(rich, /本项有未折结果；原文不再需要就在 run_code 调 tools\.fold_step\(/)
   assert.ok(!/仅提示|请现在收尾|已催/.test(rich), 'a status line states the action, not pressure or a passive notice')
   assert.ok(!/已完成并验证|里程碑/.test(rich), '0.3.11: the line names the need for the original, not a stage')
   assert.match(rich, /1 万级 token/)
@@ -435,9 +435,9 @@ test('25. the reminder is short, and the done-criterion lives in the static sect
   assert.ok(!rich.includes('判据'), 'the criterion belongs to the static section, not to a per-request line')
 
   const idle = reminderText({ results: 3, saveTokens: 0 })
-  assert.equal(idle, '本项有未折结果；原文不再需要就 fold_step({ summary: "…" })。')
-  assert.ok(idle.length <= 44, 'nothing to save -> as short as it can be: ' + idle.length + ' chars')
-  assert.ok(idle.length < 47, '0.3.11: shorter than the 0.3.10 line (47 chars)')
+  assert.equal(idle, '本项有未折结果；原文不再需要就在 run_code 调 tools.fold_step({ summary: "…" })。')
+  assert.ok(idle.length <= 64, 'nothing to save -> still short with the real path: ' + idle.length + ' chars')
+  assert.ok(idle.length >= 62 && idle.length <= 64, '0.3.13: +18 chars for the run_code/tools path, not a rewritten criterion: ' + idle.length)
   assert.ok(!idle.includes('几条'), 'not even a count: the line must be constant')
 })
 
@@ -626,14 +626,14 @@ test('39. pendingHint (0.3.10): one fixed decision checkpoint -- no count, no pe
   assert.equal(hint, pendingHint({ results: 1, bytes: 2048, saveTokens: 0 }), 'counts and size never change the wording')
   assert.equal(hint, pendingHint({ results: 19, bytes: 48973, saveTokens: 7054 }), 'same text at every pending size')
   assert.ok(hint.startsWith('[dsh-task-sweep] 检查点：'))
-  assert.match(hint, /看一眼就懂、原文不再需要就 fold_step\(\{ summary: "结论\/路径\/数字" \}\)/)
-  assert.match(hint, /还要用原文就留着或用 keepRecent:N/)
+  assert.match(hint, /看一眼就懂、原文不再需要就在 run_code 调 tools\.fold_step\(\{summary:"…"\}\)/)
+  assert.match(hint, /还用原文就留着或传 \{keepRecent:N\}/)
   assert.match(hint, /不折也可以/)
   assert.ok(!/已完成并验证|阶段|里程碑|not a read|不算.*已完成项/i.test(hint), '0.3.11: criterion is need for the original, never a stage or tool-source ban')
   assert.ok(!/已催|请现在收尾|仅提示|立即|必须/.test(hint), 'neutral checkpoint, never pressure: ' + hint)
   assert.ok(!/\d+ 条|省|K\)|KB/.test(hint), 'no status count or invoice: ' + hint)
-  assert.ok(hint.length <= 100, 'no longer than the 0.3.10 hint (100 code units): ' + hint.length + ' -> ' + hint)
-  assert.ok(Buffer.byteLength(hint, 'utf8') <= 182, 'tail line stays as cheap as 0.3.10 (182 B): ' + Buffer.byteLength(hint, 'utf8') + ' B')
+  assert.ok(hint.length <= 110, '0.3.13 path-bearing checkpoint stays within 110 code units: ' + hint.length + ' -> ' + hint)
+  assert.ok(Buffer.byteLength(hint, 'utf8') <= 190, '0.3.13 checkpoint stays within 190 B: ' + Buffer.byteLength(hint, 'utf8') + ' B')
   // Probe-only extras stay opt-in and are not part of the shipped checkpoint.
   const withSaving = pendingHint({ results: 12, bytes: 33030, saveTokens: 8200 }, { showSaving: true })
   assert.equal(withSaving, CHECKPOINT_HINT + '（省 8.2k）')
@@ -684,7 +684,7 @@ test('41. 0.1.11 defaults: fold step-sized text, remind on the first result, coa
 
   const small = reminderText({ results: 2, saveTokens: 400 })
   assert.match(small, /数百 token/)
-  assert.match(small, /原文不再需要就 fold_step\(/)
+  assert.match(small, /原文不再需要就在 run_code 调 tools\.fold_step\(/)
   const bands = [100, 400, 999].map((saveTokens) => reminderText({ results: 2, saveTokens }))
   assert.equal(new Set(bands).size, 1, 'small savings are one constant band too')
 })
@@ -745,16 +745,18 @@ test('44. 0.3.12: first sight is the neutral checkpoint; ignored checkpoints get
   assert.equal(hintKindFor('nope'), 'checkpoint')
   for (const text of [CHECKPOINT_HINT, FOLLOWUP_HINT]) {
     assert.ok(!/已催|请现在收尾|仅提示/.test(text))
+    assert.match(text, /在 run_code 调 tools\.fold_step/, 'names the host entry and the actual bound function')
+    assert.ok(!/(?<!tools\.)fold_step/.test(text), 'never presents fold_step as a bare top-level function: ' + text)
   }
-  assert.match(CHECKPOINT_HINT, /原文不再需要就 fold_step/)
+  assert.match(CHECKPOINT_HINT, /原文不再需要就在 run_code 调 tools\.fold_step/)
   assert.ok(!/已完成并验证|里程碑/.test(CHECKPOINT_HINT), '0.3.11: the need criterion replaces verified-stage wording')
   // 0.3.12: the follow-up is an ask with executable low-cost actions and an honest defer.
   assert.ok(FOLLOWUP_HINT.length <= 200 && Buffer.byteLength(FOLLOWUP_HINT, 'utf8') <= 300,
-    'fixed follow-up stays short (155 chars / 265 B): ' + FOLLOWUP_HINT.length + ' chars / ' + Buffer.byteLength(FOLLOWUP_HINT, 'utf8') + ' B')
+    '0.3.13 fixed follow-up with the real path stays short (173 chars / 279 B): ' + FOLLOWUP_HINT.length + ' chars / ' + Buffer.byteLength(FOLLOWUP_HINT, 'utf8') + ' B')
   assert.match(FOLLOWUP_HINT, /催办/)
   assert.match(FOLLOWUP_HINT, /现在/)
-  assert.match(FOLLOWUP_HINT, /fold_step\(\{ summary: "…" \}\)/)
-  assert.match(FOLLOWUP_HINT, /\{ auto: true \}/)
+  assert.match(FOLLOWUP_HINT, /在 run_code 调 tools\.fold_step\(\{summary:"…"\}\) 或 tools\.fold_step\(\{auto:true\}\)/)
+  assert.match(FOLLOWUP_HINT, /\{auto:true\}/)
   assert.match(FOLLOWUP_HINT, /keepRecent:N/)
   assert.match(FOLLOWUP_HINT, /snoozeTurns:N/)
   assert.match(FOLLOWUP_HINT, /不要为消提醒误折还要用的原文/)

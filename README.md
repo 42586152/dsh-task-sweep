@@ -177,17 +177,18 @@ observe 的那一行是 **`Nothing is collapsed here: fold_step({}) only reports
 
 ## 怎么开、怎么关
 
-### 三个折叠通道（插件页开关）
+### 插件页开关
 
-0.3.0 起，三个折叠通道各有独立开关，在 **插件 → 已安装插件 → dsh-task-sweep → 配置** 里翻，改完立即生效，不用重启：
+三个折叠通道加一个任务动作自动折叠开关，都在 **插件 → 已安装插件 → dsh-task-sweep → 配置** 里翻，改完立即生效，不用重启：
 
 | 开关 | 配置键 | 默认 | 关掉之后 |
 |---|---|---|---|
 | 折思考 | `foldReasoning` | 开 | 已完成项的思考过程不再折叠，也不再催这一项 |
 | 折工具输出 | `foldToolOutput` | 开 | 工具结果（截图最占体积）不再折叠，也不再催这一项 |
 | 折工具输入 | `foldToolArgs` | 开 | `run_code` 的程序正文不再换成 `[_swept]` |
+| 按任务完成自动折（Deep PTC） | `foldOnTaskAction` | **关** | 只关闭自动建边界；手动 `fold_step` 与上列三通道照常 |
 
-三个开关互不影响：关掉一个，另外两个照常工作。其余配置项（保留条数、字节门槛、提醒门槛等）不进开关页，仍然写在 `cordis.patch.yml` 里。
+四个开关互不影响。`foldOnTaskAction` 是 0.3.14的 opt-in，只在 `mode: apply`、Deep PTC 的 `task action=progress/complete` 成功写入记录且该卡已确认时，用这次动作已有的 evidence/summary 自动为**之前已产生**的未折结果建边界；不猜关键词或工具成功，不折该动作之后的输出，也不改 task 工具。其余配置项（保留条数、字节门槛、提醒门槛等）不进开关页，仍然写在 `cordis.patch.yml` 里。
 
 ### 其余配置
 
@@ -211,6 +212,7 @@ observe 的那一行是 **`Nothing is collapsed here: fold_step({}) only reports
     snoozeMaxTurns: 10   # 0.2.5：fold_step({ snoozeTurns }) 的上限，防止被当成「永远别催」
     foldToolArgs: true    # 0.2.7：已完成项里 run_code 的程序正文换成一行摘要（默认开，见下）
     toolArgsMinBytes: 512 # 0.2.7：小于这个的程序正文不动（摘要行也占地方）
+    foldOnTaskAction: false # 0.3.14：Deep PTC task progress/complete 成功时按已有证据/摘要自动折，默认关
     logDir: ''           # 空 = <DSH_HOME>/storages/task-sweep
 ```
 

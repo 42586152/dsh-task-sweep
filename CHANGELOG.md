@@ -2,6 +2,27 @@
 
 本项目的变更按版本倒序记录。更早的细节见 `README.md`，逐条实测证据见 `RESULTS.md`（0.3.1 起不再随发布包附带）。
 
+## 0.3.14（2026-12-18）
+
+新增 **opt-in 的 Deep PTC 任务动作自动折叠**：用户在插件页/配置显式打开 `foldOnTaskAction` 后，模型做本来就会做的 `task action=progress/complete` 并成功写入任务记录，插件就复用动作里已写的 evidence / summary 自动给**此前已产生**的未折结果建边界；不再要求模型为了折再额外调一次 `fold_step`。**默认关**；2026-12-18 已在桌面运行时部署并开启验证。只作用于 Deep PTC 任务动作、只在该卡已确认且本次调用确实新写入有效记录时触发，不猜关键词、不从 `present`/todo/turn-end 推断、不改 Deep PTC。
+
+- 开关：`lib/config.js` 增加 `foldOnTaskAction`（volatile，default false，可在插件页单独翻，无需重启）；`lib/client.js` 的开关页多一行并修正旧三开关的默认值读取；`resolveConfig` 与 `runtime.taskActionFoldOn` 只有在 `mode: apply` 且原始 live 值显式为 true 才生效。`observe` 永不自动写边界；关闭后不再新生边界，既有 mark 仍按原语义读取。
+- 触发：新 `lib/features/fold-on-task.js` 监听 `tools/pre-execute`（仅成功任务调用前记当前 `session.seq`）+ `tools/result`。仅 `exec.name === 'task'`、成功结果、参数 action 为 `progress` 或 `complete`；读 `[startSeq, session.seq)` 内新写入的 `plugin:dsh-deep-ptc-mode/task` 记录。要求其上一条确认状态为 confirmed（最小正向重放 confirm/close/draft；没有确认、只有 pending draft、close 后不触发）。`progress` 需有带 id 的非空 evidence；`complete` 必须实际新写 `op:'close', closed.status:'done'`，优先其 `summary`，否则用本次 done evidence，无可用文本不编造。证据去空白压成一行、按既有 SUMMARY_CODE_UNITS 安全截断。
+- 共用折叠核心：将原 `fold_step` 的建边界逻辑抽到 `lib/fold-boundary.js` 的 `foldTaskWith(rt,args,exec,options)`，手动与自动共用 claimWindow/keepRecent/error/预览/spill/回执。自动路径先预览，若没有实际可折的 results 或 run_code 正文则不写空边界（记 `auto-task` outcome）；mark 加 `origin:'task-action'`、`taskAction`、`taskEventSeq`，日志加 `taskVersion`、`summarySource`。自动边界只认领动作发生前已有的结果；同 `run_code` 中完成后继续产生的结果留给后续，不被该边界吞掉。
+- 报告：`itemsOf/totals` 透传并计数 `origin`，账本标 `[auto:progress|complete]`；`hintConversion` 跳过自动 mark（不计作被提醒转化），`autoMarks` 字段及口径注明。手动 mark、转化和既有输出在无自动 mark 时保持原样。
+- 日志：`mounted` 审计行加 `foldOnTaskAction`，可直接核对重载后读到的开关值。
+- 测试：新增 `test/fold-on-task.test.js` 14 条（默认关、live 开关、严格布尔、progress/complete 摘要、截断单行、未确认/关闭、非完成 action、无新记录/失败/错 callId/重放、穿插非 task 结果不丢水位、后续结果不吞、observe/无可折不建边界、keepRecent 延后）；config 增加默认关/live/非布尔拒绝断言及设置页渲染/点击写入测试；report 增加自动 mark 标已排除转化测试。全套 9 套 **231/231** 通过（原 213 + `fold-on-task` 14 + report 2 + config 2）。已在桌面运行时实测一次：0.3.14 重载后 `task action=progress` 生成自动边界（15 条认领 / 9 条实折 / 22,809 B），紧接请求 `sweep` 成功，无 error/warn。也核对了更早真实会话（`session-924c9fa2…`，T85）的事件顺序：`tool/ptc-dispatch-start` → progress → close(done) → `tool/ptc-dispatch` err=false；与适配器假设一致。未做长期质量/成本对照。
+
+## 0.3.13（2026-12-18）
+
+只修 `fold_step` 的调用引导：模型可见的静态段、工具描述、两类固定提醒、可选运行时 context 和错误参数回执都写明真实入口是在 `run_code` 内调用 `tools.fold_step(...)`；不再把 `fold_step(...)` 写成顶层直调。**工具名、参数、触发门槛、退避、折叠边界、保留策略、审计字段均不变，也不需要改 Deep PTC。**
+
+- 静态 apply 段：`Inside run_code, await tools.fold_step(...)`；调用形态一行逐项加 `tools.` 前缀，其余判据/保留/防催办/防囤积规则原文保留。实际 2084 字符 / 2098 B（仍在 0.3.11 的 2100 字符、2100 B 预算内）。
+- `fold_step` 描述：apply 开头 997 字符（上限 1000），首句写明在 `run_code` 用 `await tools.fold_step({ summary: "..." })`、不要当顶层工具调用；observe 204 字符（原 247），开头标明 OBSERVE mode 且给出实际入口；`keepRecent` 参数说明也指向 `run_code` 内的后续调用。
+- 提醒：`CHECKPOINT_HINT` 109 字符 / 183 B（原 100/182），`FOLLOWUP_HINT` 173 字符 / 279 B（原 155/265），`reminderText` 空闲 62 字符、有省量 79 字符；均固定文本，只在既有发送点发，不增加催促词或发送频率。
+- 错误参数回执：裸字符串、旧 `text` 字段仍宽容按摘要处理，但警告明确给出在 `run_code` 内调用 `tools.fold_step({ summary: "…" })`。顶层不存在可直接由插件接管的裸 `fold_step`；此轮不新增直调工具、不改宿主。
+- 测试：rewrite 与 fake-host 更新旧文案/版本号断言，补实际路径、禁止裸调用、长度预算和错形回执断言；config 核对候选版本。本条调用引导随 0.3.14 一起部署到桌面运行时。
+
 ## 0.3.12（2026-12-17）
 
 给尾部提醒加回分层的「催办」：首次仍发中性检查点，被忽略后的后续发送点改发固定催办文案；**有模型可见文案与审计字段变化，需重载插件/重启后生效**。静态段/工具说明、提醒门槛、退避节奏、fold 计划、边界恢复、keepRecent、snooze 与通道开关均不变。

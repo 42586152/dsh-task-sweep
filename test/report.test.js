@@ -447,3 +447,45 @@ test('0.3.10: the count is positional: a hint written after its own dispatch see
   const reverse = hintConversion([{ ts: 1, kind: 'hint' }, { ts: 1, kind: 'dispatch' }, { ts: 1, kind: 'mark' }])
   assert.equal(reverse.items[0].requestsToMark, 1, 'one dispatch line sits after the hint line')
 })
+
+test('0.3.14 candidate: task-action auto marks do not count as hint conversion', () => {
+  const auto = { ts: 3, kind: 'mark', summary: 'auto', origin: 'task-action', taskAction: 'progress' }
+  const events = [
+    { ts: 1, kind: 'hint', streak: 1, results: 2, bytes: 4000, saveTokens: 100 },
+    { ts: 2, kind: 'dispatch' },
+    auto,
+    { ts: 4, kind: 'dispatch' }, { ts: 5, kind: 'dispatch' }, { ts: 6, kind: 'dispatch' }, { ts: 7, kind: 'dispatch' },
+    { ts: 8, kind: 'mark', summary: 'manual' },
+  ]
+  const c = hintConversion(events)
+  assert.equal(c.autoMarks, 1)
+  assert.equal(c.items[0].requestsToMark, 5, 'the next manual mark, not the automatic one, closes the count')
+  assert.equal(c.items[0].converted, false, 'an auto boundary never makes the hint look converted')
+  assert.equal(c.converted, 0)
+  // If there is no manual mark at all, the hint stays withoutMark rather than counting the auto one.
+  const onlyAuto = hintConversion([{ ts: 1, kind: 'hint' }, { ts: 2, kind: 'dispatch' }, auto])
+  assert.equal(onlyAuto.items[0].requestsToMark, null)
+  assert.equal(onlyAuto.items[0].converted, false)
+  assert.equal(onlyAuto.autoMarks, 1)
+})
+
+test('0.3.14 candidate: the ledger labels task-action marks and explains the conversion exclusion', () => {
+  const auto = mark({ at: 10, summary: 'G1: 检查通过', origin: 'task-action', taskAction: 'progress', taskEventSeq: 4 })
+  const report = summarizeSession({
+    sessionId: 's-1',
+    events: [
+      { ts: 1, kind: 'hint', streak: 1, results: 2, bytes: 4000, saveTokens: 100 },
+      { ts: 2, kind: 'dispatch' },
+      { ts: 10, kind: 'mark', summary: 'G1: 检查通过', origin: 'task-action', taskAction: 'progress', taskEventSeq: 4, sweptResults: 1, sweptImages: 0, bytes: 180000, saveBytes: 180000, saveTokens: 180000 },
+      { ts: 12, kind: 'mark', summary: '手动收尾' },
+    ],
+    marks: [auto, mark({ at: 12, summary: '手动收尾' })],
+  })
+  assert.equal(report.totals.auto, 1)
+  assert.equal(report.items[0].origin, 'task-action')
+  assert.equal(report.conversion.autoMarks, 1)
+  const text = formatReport(report)
+  assert.match(text, /折掉的项（2 项，其中 1 项由任务动作自动折）/)
+  assert.match(text, /\[auto:progress\] G1: 检查通过/)
+  assert.match(text, /已排除 1 条任务动作自动 mark/)
+})

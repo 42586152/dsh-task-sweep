@@ -127,9 +127,11 @@ test('mounts, registers fold_step and writes a mounted line', () => {
   // 0.2.6: this mount is observe, so the description must describe observe (the apply text,
   // which documents the query form, is asserted in its own test below).
   assert.match(definition.description, /OBSERVE/, 'observe says so in the tool description')
+  assert.match(definition.description, /^OBSERVE mode: in run_code, await tools\.fold_step\(\{\}\)/, 'observe description names the real entry within the old 247-char budget')
   assert.doesNotMatch(definition.description, /replaced by one summary line/,
     'observe must not promise a collapse that never happens')
   const applyDefinition = mount({ logDir: newDir(), mode: 'apply' }).tools.get('fold_step')
+  assert.match(applyDefinition.description, /^In run_code, await tools\.fold_step\(\{ summary: "\.\.\." \}\); never call it as a top-level tool\./, 'apply names the real entry and warns against a top-level call')
   assert.match(applyDefinition.description, /{} only reports what is pending/, 'the query form is documented for the model')
 
   const lines = readJsonl(logFileFor(dir, 'log-plugin'))
@@ -622,7 +624,9 @@ test('the prompt section is static and spells out the per-item rule (P5 + 0.3.4)
   assert.match(section.text, /never fold early just to silence it, and not folding is a legitimate answer/, 'anti-pressure guard kept')
   assert.match(section.text, /do not hoard spent results until the end/, 'anti-hoarding guard kept')
   assert.match(section.text, /keepRecent:N/, 'the partial-fold outlet stays')
-  assert.match(section.text, /Call forms: fold_step\(\{\}\) only reports what is pending and closes nothing/, 'query form stays')
+  assert.match(section.text, /Inside run_code, await tools\.fold_step\(/, '0.3.13: names the real invocation path')
+  assert.match(section.text, /Call forms inside run_code: tools\.fold_step\(\{\}\) only reports what is pending and closes nothing/, 'query form stays')
+  assert.ok(!/(?<!tools\.)fold_step/.test(section.text), 'no bare fold_step callable in the apply section')
   assert.ok(section.text.length <= 2100 && Buffer.byteLength(section.text) <= 2100, '0.3.11 compresses the static section below 2100 chars (0.3.10: 4181)')
   assert.match(section.text, /Before writing your final answer/, 'self-check before the final answer')
   assert.match(section.text, /\{ auto: true \} writes the summary from the newest run_code description/, '0.3.11: auto summary is still static and documented')
@@ -653,7 +657,8 @@ test('observe mode ships one line instead of the nine rules (0.2.6, plan task 8)
   // The whole point: one line of state, not a manual for a machine that is switched off.
   assert.ok(observeText.length < 300, 'observe section is a line, got ' + observeText.length + ' chars')
   assert.match(observeText, /observe/i)
-  assert.match(observeText, /fold_step/, 'the tool is resident, so name it')
+  assert.match(observeText, /run_code[\s\S]*tools\.fold_step/, 'the bound tool is named with its real entry')
+  assert.ok(!/(?<!tools\.)fold_step/.test(observeText), 'no bare fold_step callable in the observe section')
   // What it must NOT contain: the folding rules, which observe never applies.
   assert.doesNotMatch(observeText, /ONE ITEM = ONE VERIFIED STEP/)
   assert.doesNotMatch(observeText, /Desktop and GUI work/)
@@ -970,6 +975,7 @@ test('a string argument is treated as the summary, with a loud warning (measured
   })
   assert.match(reply, /已完成：把窗口拖到左边/)
   assert.match(reply, /参数是字符串/)
+  assert.match(reply, /在 run_code 内调用 tools\.fold_step\(\{ summary: "一句话摘要" \}\)/, 'wrong-form warning teaches the real path')
   const marks = readJsonl(marksFileFor(dir))
   assert.equal(marks.length, 1, 'the call really recorded a boundary instead of a query')
   assert.equal(marks[0].summary, '把窗口拖到左边')
@@ -1009,7 +1015,7 @@ test('the reminder teaches the object form and adds a size bucket past 1 MB', ()
   const smallList = messages() // one 180 KB screenshot
   small.streamListener().call({ adapterStream: () => 'STREAM' }, { sessionId: 's-mb1', messages: smallList }, () => 'NEXT')
   const smallText = small.contextProvider().text({ agent: { session: { id: 's-mb1' } } })
-  assert.match(smallText, /fold_step\(\{ summary:/)
+  assert.match(smallText, /在 run_code 调 tools\.fold_step\(\{ summary:/)
   assert.equal(smallText.includes('MB'), false, 'below 1 MB the text stays quiet about size')
 
   const big = mount({ logDir: newDir(), mode: 'apply', keepRecentImages: 0, keepRecentResults: 0 })
@@ -2311,6 +2317,7 @@ test('0.3.4 phase 2: an explicit summary, text or string argument wins over auto
 
   const second = await tool.execute({ auto: true, text: '兼容摘要' }, exec)
   assert.match(second, /参数用了 text/)
+  assert.match(second, /请在 run_code 内调用 tools\.fold_step\(\{ summary: "…" \}\)/, 'text-field warning teaches the actual path and field')
   assert.match(second, /已完成：兼容摘要/)
   const third = await tool.execute('字符串摘要', exec)
   assert.match(third, /参数是字符串/)
@@ -2413,10 +2420,13 @@ test('0.3.7: the tail hint does not repeat every request and never prints 已催
     const text = JSON.stringify(options.messages)
     if (index === 0) {
       assert.ok(text.includes('检查点：'), '0.3.12: the first hint stays the neutral checkpoint')
-      assert.ok(text.includes('原文不再需要就 fold_step('))
+      assert.ok(text.includes('原文不再需要就在 run_code 调 tools.fold_step('))
+      assert.ok(!/(?<!tools\.)fold_step/.test(text), '0.3.13: emitted checkpoint never teaches a bare call')
     } else {
       assert.ok(text.includes('催办：'), '0.3.12: an ignored checkpoint repeats as the follow-up at streak 3 and 7')
       assert.ok(text.includes('现在就做折叠判断'))
+      assert.ok(text.includes('在 run_code 调 tools.fold_step({summary:') && text.includes('tools.fold_step({auto:true})'))
+      assert.ok(!/(?<!tools\.)fold_step/.test(text), '0.3.13: emitted follow-up never teaches a bare call')
       assert.ok(text.includes('snoozeTurns:N'))
     }
     assert.ok(!text.includes('待折 '), 'the fixed wording carries no status count')
@@ -2482,6 +2492,7 @@ test('0.3.11: the static section folds spent results at once, never for a remind
   assert.match(text, /do not hoard spent results until the end/i)
   assert.match(text, /Fold as soon as the original is spent/i)
   assert.match(text, /No stage, verification, or reminder has to come first/i)
+  assert.match(desc, /^In run_code, await tools\.fold_step\(/, '0.3.13 description teaches the bound call first')
   assert.match(desc, /Fold a spent result at once/)
   assert.match(desc, /no stage, verification or reminder first/)
   assert.match(desc, /never fold just to silence a checkpoint/)
@@ -2491,9 +2502,10 @@ test('0.3.11: the static section folds spent results at once, never for a remind
   assert.match(text, /pass keepRecent:N/)
   assert.match(text, /exact paths, numbers and test results|paths and line ranges, seq\/step\/call ids, counts, test results/)
   assert.match(host.tools.get('fold_step').parameters.properties.keepRecent.description, /newest N results/)
+  assert.match(host.tools.get('fold_step').parameters.properties.keepRecent.description, /later tools\.fold_step call in run_code claims them/, 'parameter help also names the real path')
   assert.ok(!/已催/.test(text) && !/已催/.test(desc))
   // 0.3.11 compression budget: section 4181 -> <= 2100 chars; description ~1536 -> <= 1000 chars.
-  assert.ok(text.length <= 2100 && Buffer.byteLength(text) <= 2100, 'section within 2100: ' + text.length + ' chars / ' + Buffer.byteLength(text) + ' B')
+  assert.ok(text.length <= 2100 && Buffer.byteLength(text) <= 2100, '0.3.13 section stays within the 0.3.11 budget: ' + text.length + ' chars / ' + Buffer.byteLength(text) + ' B')
   assert.ok(desc.length <= 1000, 'fold_step description compressed to <= 1000 chars (0.3.10 ~1536), got ' + desc.length)
 })
 
@@ -2591,7 +2603,7 @@ test('0.3.10: audit hint lines carry the wording hash and version, and the repor
   assert.equal(reportJson.conversion.items[0].streak, hints[0].streak)
   assert.equal(hints[0].hintKind, 'checkpoint', '0.3.12: the first sight is labelled as the neutral checkpoint')
   assert.equal(reportJson.conversion.items[0].hintKind, 'checkpoint', 'the report passes the tier through for per-tier comparison')
-  assert.equal(hints[0].version, '0.3.12')
+  assert.equal(hints[0].version, VERSION)
 })
 
 test('0.3.12: checkpoint at streak 1, fixed follow-up at streak 3; a mark resets to the checkpoint', async () => {
