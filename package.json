@@ -1,7 +1,6 @@
 {
   "name": "dsh-task-sweep",
   "version": "0.3.14",
-  "private": true,
   "description": "Task-level context sweep for DeepSeek Harness: when one item of a multi-step task is done, replace that item's tool results (screenshots especially) in the OUTGOING request with one line of text. The session log is never modified. Default mode is observe.",
   "keywords": [
     "dsh",
@@ -49,5 +48,14 @@
     "test": "node test/rewrite.test.js && node test/fake-host.test.js && node test/referenced.test.js && node test/text.test.js && node test/reasoning.test.js && node test/report.test.js && node test/channels.test.js && node test/fold-on-task.test.js && node test/config.test.js",
     "report": "node bin/sweep-report.mjs"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/42586152/dsh-task-sweep.git"
+  },
+  "homepage": "https://github.com/42586152/dsh-task-sweep#readme",
+  "bugs": {
+    "url": "https://github.com/42586152/dsh-task-sweep/issues"
+  },
+  "author": "42586152"
 }

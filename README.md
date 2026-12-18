@@ -18,7 +18,9 @@
   `desktop` 换成本机的 profile 名（桌面版通常是 `desktop`；用 `dsh --profile web` 启动的填 `web`）。装完重启该 profile。
 - **从源码装**：`dsh plugin --profile desktop add github:42586152/dsh-task-sweep`
 
-npm：<https://www.npmjs.com/package/dsh-task-sweep> · 源码：<https://github.com/42586152/dsh-task-sweep>
+npm：<https://www.npmjs.com/package/dsh-task-sweep> · 源码：<https://github.com/42586152/dsh-task-sweep> · 版本说明：<https://github.com/42586152/dsh-task-sweep/releases/tag/v0.3.14>
+
+> 0.3.14 新增可选的 `foldOnTaskAction`：开启后，Deep PTC 的 `task action=progress/complete` 成功时会复用你刚写的证据/完成摘要，自动把此前已用完的结果折成一行。默认关，不改变旧行为；开启后显式 `fold_step` 仍可用。
 
 **装好默认是 `observe` 模式：只统计、不改任何请求。** 先去日志看真实数字，觉得靠谱再在 profile 的 `cordis.patch.yml` 里开 `apply`：
 
